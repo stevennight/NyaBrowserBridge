@@ -1,0 +1,29 @@
+{
+  "name": "nya-browser-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight external multi-browser control bridge for Google Antigravity",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "npm run build -w @nya/shared && npm run build -w @nya/hub-mcp && npm run build -w @nya/extension",
+    "typecheck": "npm run typecheck -w @nya/shared && npm run typecheck -w @nya/hub-mcp && npm run typecheck -w @nya/extension",
+    "test": "npm test -w @nya/shared && npm test -w @nya/hub-mcp",
+    "install:plugin": "node scripts/install.mjs",
+    "package:ext": "node scripts/package-ext.mjs",
+    "clean": "rm -rf packages/*/dist release"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.305",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
