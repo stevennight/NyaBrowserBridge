@@ -1,0 +1,12 @@
+{
+  "name": "nya-browser-bridge",
+  "displayName": "NyaBrowserBridge",
+  "version": "0.1.0",
+  "description": "Control multiple logged-in external browsers (Chrome profiles, Edge, Brave) simultaneously with fast batch actions and alias routing — zero dev port config.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "列出当前已连接的外部浏览器和待配对的扩展",
+    "配对新打开的浏览器并命名为 buyer",
+    "在 buyer 浏览器下单，然后切到 admin 浏览器审核并确认"
+  ]
+}

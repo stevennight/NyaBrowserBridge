@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nya-browser-bridge": {
+      "command": "node",
+      "args": ["__MCP_SHIM_PATH__"]
+    }
+  }
+}
