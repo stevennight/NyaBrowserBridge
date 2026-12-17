@@ -484,6 +484,31 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
     const action = actions[i];
     const t0 = Date.now();
 
+    if (action.op === 'sleep') {
+      const totalMs = Math.min(action.ms ?? 250, 15_000);
+      const endAt = Date.now() + totalMs;
+      while (Date.now() < endAt) {
+        if (paused) {
+          await sendOverlay(tabId, { mode: 'active', alias: config.alias, label: '已暂停', paused: true });
+          return {
+            ok: false,
+            completedSteps,
+            totalSteps: actions.length,
+            failedStep: i + 1,
+            pausedByUser: true,
+            error: 'Paused by user',
+            results,
+          };
+        }
+        await new Promise((r) => setTimeout(r, Math.min(100, endAt - Date.now())));
+      }
+      // If a preceding click/press triggered navigation, wait briefly for completion.
+      await waitForTabComplete(tabId, 5_000).catch(() => {});
+      results.push({ step: i + 1, op: action.op, ok: true, durationMs: Date.now() - t0 });
+      completedSteps += 1;
+      continue;
+    }
+
     if (action.op === 'navigate') {
       const targetUrl = action.url ?? action.value ?? '';
       const check = checkUrlAllowed(targetUrl, config.domainRules);
@@ -520,7 +545,16 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
     const stepRes = await chrome.tabs
       .sendMessage(tabId, { type: 'nya:step', action, snapshotId })
       .catch(async (err) => {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        const message = err instanceof Error ? err.message : String(err);
+        // Clicking/pressing Enter often triggers immediate navigation, closing the old page's port.
+        if (
+          (action.op === 'click' || action.op === 'press') &&
+          /message channel is closed|back\/forward cache|Receiving end does not exist/i.test(message)
+        ) {
+          await waitForTabComplete(tabId, 10_000).catch(() => {});
+          return { ok: true, detail: `${action.op} triggered navigation` };
+        }
+        return { ok: false, error: message };
       });
 
     if (stepRes?.ok && typeof stepRes.needsCdpText === 'string') {

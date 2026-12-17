@@ -273,9 +273,23 @@ function formatElementLine(item: SnapshotElement): string {
   return parts.join(' ');
 }
 
+function cleanHref(raw: string, maxLen = 48): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('javascript:')) return '';
+  if (trimmed.length <= maxLen) return trimmed;
+  try {
+    const u = new URL(trimmed, window.location.href);
+    const compact = `${u.origin}${u.pathname}`;
+    if (compact.length <= maxLen) return u.search ? `${compact}?…` : compact;
+    return compact.slice(0, maxLen - 1) + '…';
+  } catch {
+    return trimmed.slice(0, maxLen - 1) + '…';
+  }
+}
+
 function captureSnapshot(
   scopeSelector?: string,
-  maxElements = 200,
+  maxElements = 120,
   includeAllFrames = true
 ): ContentSnapshotPayload {
   const root: ParentNode = scopeSelector
@@ -302,8 +316,6 @@ function captureSnapshot(
     }
 
     const ref = elements.length + 1;
-    refMap.set(ref, new WeakRef(el));
-
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || undefined;
     const htmlInput = el as HTMLInputElement;
@@ -351,15 +363,17 @@ function captureSnapshot(
     } else {
       const txt = cleanText((el as HTMLElement).innerText || el.textContent, 80);
       if (txt) item.text = txt;
-      if (tag === 'a' && htmlAnchor.href) {
-        const href = el.getAttribute('href') || '';
-        if (href && !href.startsWith('javascript:')) {
-          item.href = cleanText(href, 80);
+      if (tag === 'a') {
+        if (!txt && !label) continue;
+        if (htmlAnchor.href) {
+          const shortHref = cleanHref(el.getAttribute('href') || '');
+          if (shortHref) item.href = shortHref;
         }
       }
       if ((el as HTMLButtonElement).disabled) item.disabled = true;
     }
 
+    refMap.set(ref, new WeakRef(el));
     elements.push(item);
   }
 
@@ -652,7 +666,14 @@ async function executeStep(action: BatchAction, snapshotId?: string): Promise<St
     target.dispatchEvent(new KeyboardEvent('keydown', opts));
     target.dispatchEvent(new KeyboardEvent('keypress', opts));
     target.dispatchEvent(new KeyboardEvent('keyup', opts));
-    if (key === 'Enter' && target.tagName === 'INPUT') {
+    if (
+      key === 'Enter' &&
+      (target.tagName === 'INPUT' ||
+        (target.tagName === 'TEXTAREA' &&
+          (target.getAttribute('role') === 'combobox' ||
+            target.getAttribute('role') === 'searchbox' ||
+            target.getAttribute('enterkeyhint') === 'search')))
+    ) {
       const form = target.closest('form');
       if (form) form.requestSubmit?.();
     }
