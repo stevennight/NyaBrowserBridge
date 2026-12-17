@@ -2,7 +2,21 @@
 
 面向 **Google Antigravity** 深度优化的轻量级外部浏览器控制插件（Chrome MV3 扩展 + 本地多浏览器 Hub MCP + Antigravity Plugin）。
 
-> **核心定位**：把多个日常已登录不同账号的外部浏览器（Chrome 多 Profile / Edge / Brave）变成 Antigravity 的高速执行手脚——**像 ChatGPT Chrome 插件一样开箱即用，又具备多账号并发联调与批量高速执行能力。**
+> **核心定位**：把多个日常已登录不同账号的外部浏览器（Chrome 多 Profile / Edge / Brave）变成 AI Agent 的高速执行手脚——**像 ChatGPT Chrome 插件一样开箱即用，又具备多账号并发联调与批量高速执行能力。**
+
+> **兼容性说明（Antigravity 优先，兼容标准 MCP）**：
+> - **Google Antigravity（一等公民 / 开箱即用）**：提供完整原生 Plugin（`plugin/`）、自动路由防抢占规则（`rules/AGENTS.md`）、`flash` 轻量专属 Subagent（`nya-browser-runner`）、专属 Skill 与一键安装脚本（`npm run install:plugin`）。
+> - **其他支持 stdio MCP 的客户端（Claude Desktop / Claude Code / Cursor / Windsurf / Cline 等）**：底层的 MV3 扩展 + 单例 Hub + `mcp-shim.mjs` 是**完全通用的标准 stdio MCP Server**，只需执行 `npm install && npm run build`，并将下方配置加入对应客户端的 MCP 设置即可使用全部 10 个 `nya_*` 工具（不含 Antigravity 专属的子代理/规则包）：
+>   ```json
+>   {
+>     "mcpServers": {
+>       "nya-browser-bridge": {
+>         "command": "node",
+>         "args": ["/绝对路径/NyaBrowserBridge/packages/hub-mcp/dist/bundle/mcp-shim.mjs"]
+>       }
+>     }
+>   }
+>   ```
 
 ---
 
