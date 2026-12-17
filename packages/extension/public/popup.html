@@ -50,6 +50,40 @@
         <div class="label">受控标签页 (<span id="tabCount">0</span>)</div>
         <ul id="tabList" class="tab-list"></ul>
       </section>
+
+      <details class="card advanced">
+        <summary class="label summary-toggle">高级设置</summary>
+        <div class="adv-body">
+          <label class="toggle-row">
+            <span>保护高敏域名（支付/网银/密码库）</span>
+            <input id="protectSensitiveChk" type="checkbox" checked />
+          </label>
+          <label class="toggle-row">
+            <span>自动归入 NyaBridge 标签组</span>
+            <input id="groupTabsChk" type="checkbox" checked />
+          </label>
+          <div class="field-row">
+            <label class="label" for="hubPortInput">Hub 端口</label>
+            <input id="hubPortInput" type="number" min="1" max="65535" value="43919" class="port-input" />
+          </div>
+          <div class="field-col">
+            <label class="label" for="allowlistInput">允许域名白名单（逗号分隔，留空不限）</label>
+            <input id="allowlistInput" type="text" placeholder="localhost, *.example.com" />
+          </div>
+          <div class="field-col">
+            <label class="label" for="blocklistInput">额外屏蔽域名（逗号分隔）</label>
+            <input id="blocklistInput" type="text" placeholder="internal.secret.com" />
+          </div>
+          <div class="adv-actions">
+            <button id="saveSettingsBtn" class="btn secondary">保存设置</button>
+            <button id="unpairBtn" class="btn danger">重置配对</button>
+          </div>
+          <div class="meta-row">
+            <span>快捷键 <code>Alt+Shift+P</code> 随时暂停</span>
+            <span id="extIdLabel" class="mono"></span>
+          </div>
+        </div>
+      </details>
     </div>
     <script src="popup.js"></script>
   </body>

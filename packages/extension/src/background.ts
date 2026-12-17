@@ -11,12 +11,16 @@ import {
   type BatchStepResult,
   type BrowserKind,
   type DomainRules,
+  type EvalResult,
   type ExtRpcMethod,
   type ExtToHubMessage,
   type HubToExtMessage,
+  type ScreenshotResult,
   type SnapshotResult,
   type TabInfo,
 } from '@nya/shared';
+import { CdpManager } from './cdp';
+import type { OverlayState } from './overlay';
 
 interface StoredConfig {
   profileId: string;
@@ -49,6 +53,20 @@ let lastError: string | undefined;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 const controlledTabs = new Set<number>();
+
+const cdp = new CdpManager((tabId, consoleEntry, networkError) => {
+  if (connState !== 'connected') return;
+  sendHub({
+    type: 'ext:diagnostics',
+    tabId,
+    console: consoleEntry,
+    networkError,
+  });
+});
+
+async function sendOverlay(tabId: number, state: OverlayState): Promise<void> {
+  await chrome.tabs.sendMessage(tabId, { type: 'nya:overlay', state }).catch(() => {});
+}
 
 function detectBrowser(): BrowserKind {
   const ua = navigator.userAgent || '';
@@ -490,13 +508,28 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
     const freshTab = await chrome.tabs.get(tabId);
     assertTabUrlAllowed(freshTab.url);
     await ensureContentScript(tabId);
+    await sendOverlay(tabId, {
+      mode: 'active',
+      alias: config.alias,
+      label: `执行中 (${i + 1}/${actions.length}): ${action.op}`,
+      paused: false,
+    });
 
     const stepRes = await chrome.tabs
       .sendMessage(tabId, { type: 'nya:step', action, snapshotId })
       .catch(async (err) => {
-        // Page might have just navigated; re-inject once and report.
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       });
+
+    if (stepRes?.ok && typeof stepRes.needsCdpText === 'string') {
+      try {
+        await cdp.insertText(tabId, stepRes.needsCdpText);
+        stepRes.detail = `Inserted ${stepRes.needsCdpText.length} chars via CDP`;
+      } catch (err) {
+        stepRes.ok = false;
+        stepRes.error = `CDP insertText fallback failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
 
     if (!stepRes?.ok) {
       results.push({
@@ -506,6 +539,7 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
         durationMs: Date.now() - t0,
         error: stepRes?.error || 'Step failed',
       });
+      await sendOverlay(tabId, { mode: 'hidden' });
       const currentSnapshot = await takeSnapshot(tabId, scopeSelector).catch(() => undefined);
       return {
         ok: false,
@@ -527,6 +561,8 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
     });
     completedSteps += 1;
   }
+
+  await sendOverlay(tabId, { mode: 'hidden' });
 
   let currentSnapshot: SnapshotResult | undefined;
   if (returnSnapshot) {
@@ -607,6 +643,8 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
     case 'tabs.detach': {
       const tabId = params.tabId as number;
       controlledTabs.delete(tabId);
+      await cdp.detach(tabId);
+      await sendOverlay(tabId, { mode: 'hidden' });
       pushStateToHub();
       broadcastState();
       return { detached: true };
@@ -621,6 +659,163 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
     }
     case 'batch':
       return runBatch(params);
+    case 'screenshot': {
+      const tab = await resolveTab(params.tabId as number | undefined);
+      const tabId = tab.id!;
+      assertTabUrlAllowed(tab.url);
+      const format: 'png' | 'jpeg' = params.format === 'jpeg' ? 'jpeg' : 'png';
+      const quality = typeof params.quality === 'number' ? params.quality : 85;
+      const fullPage = Boolean(params.fullPage);
+      const selector = params.selector as string | undefined;
+      const ref = params.ref as number | undefined;
+
+      if (!fullPage && !selector && ref === undefined) {
+        await chrome.tabs.update(tabId, { active: true });
+        if (tab.windowId !== undefined) {
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        }
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+          format,
+          quality: format === 'jpeg' ? quality : undefined,
+        });
+        const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
+        return {
+          tabId,
+          mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+          base64,
+        } satisfies ScreenshotResult;
+      }
+
+      let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
+      if (selector || ref !== undefined) {
+        await ensureContentScript(tabId);
+        const rectRes = await chrome.tabs.sendMessage(tabId, { type: 'nya:get_rect', selector, ref });
+        if (!rectRes?.ok || !rectRes.rect) {
+          throw new Error(rectRes?.error || 'Could not locate element for screenshot');
+        }
+        clip = {
+          x: Math.max(0, rectRes.rect.x),
+          y: Math.max(0, rectRes.rect.y),
+          width: Math.max(1, rectRes.rect.width),
+          height: Math.max(1, rectRes.rect.height),
+          scale: 1,
+        };
+      }
+
+      const wasAttached = cdp.isAttached(tabId);
+      try {
+        return await cdp.captureScreenshot(tabId, { format, quality, fullPage, clip });
+      } finally {
+        if (!wasAttached) {
+          await cdp.detach(tabId);
+        }
+      }
+    }
+    case 'eval': {
+      const tab = await resolveTab(params.tabId as number | undefined);
+      const tabId = tab.id!;
+      assertTabUrlAllowed(tab.url);
+      const expression = String(params.expression || '');
+      const awaitPromise = params.awaitPromise !== false;
+      const useCdp = Boolean(params.useCdp);
+
+      if (useCdp) {
+        return cdp.evaluate(tabId, expression, awaitPromise);
+      }
+
+      try {
+        const injected = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          args: [expression, awaitPromise],
+          func: async (code: string, shouldAwait: boolean) => {
+            try {
+              const fn = new Function(`return (${code});`);
+              let val = fn();
+              if (shouldAwait && val && typeof val.then === 'function') {
+                val = await val;
+              }
+              return { ok: true, value: val };
+            } catch (err) {
+              return { ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          },
+        });
+        const first = injected[0]?.result as EvalResult | undefined;
+        if (first) {
+          if (!first.ok && first.error && /unsafe-eval|Content Security Policy/i.test(first.error)) {
+            return cdp.evaluate(tabId, expression, awaitPromise);
+          }
+          return first;
+        }
+        return { ok: true, value: undefined } satisfies EvalResult;
+      } catch (err) {
+        // Fallback to CDP Runtime.evaluate when MAIN world injection fails.
+        return cdp.evaluate(tabId, expression, awaitPromise).catch(() => ({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+      }
+    }
+    case 'diagnostics': {
+      const tab = await resolveTab(params.tabId as number | undefined);
+      const tabId = tab.id!;
+      if (params.attachCdp) {
+        await cdp.attach(tabId, true);
+      }
+      return {
+        tabId,
+        url: tab.url || '',
+        cdpAttached: cdp.isAttached(tabId),
+      };
+    }
+    case 'upload': {
+      const tab = await resolveTab(params.tabId as number | undefined);
+      const tabId = tab.id!;
+      assertTabUrlAllowed(tab.url);
+      const files = (params.files as string[]) || [];
+      if (files.length === 0) throw new Error('No files provided for upload.');
+      await ensureContentScript(tabId);
+      const mark = await chrome.tabs.sendMessage(tabId, {
+        type: 'nya:mark_upload',
+        selector: params.selector,
+        ref: params.ref,
+      });
+      if (!mark?.ok) throw new Error(mark?.error || 'Could not locate file input element');
+
+      const wasAttached = cdp.isAttached(tabId);
+      try {
+        await cdp.setFileInputFiles(tabId, '[data-nya-upload-target="1"]', files);
+        return { ok: true, fileCount: files.length };
+      } finally {
+        if (!wasAttached) await cdp.detach(tabId);
+      }
+    }
+    case 'takeover.start': {
+      const tab = await resolveTab(params.tabId as number | undefined);
+      const tabId = tab.id!;
+      await markTabControlled(tab);
+      await chrome.tabs.update(tabId, { active: true });
+      if (tab.windowId !== undefined) {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      await ensureContentScript(tabId).catch(() => {});
+      await sendOverlay(tabId, {
+        mode: 'takeover',
+        takeoverId: String(params.takeoverId || ''),
+        reason: String(params.reason || '请手动完成当前步骤'),
+        instructions: typeof params.instructions === 'string' ? params.instructions : undefined,
+        alias: config.alias,
+      });
+      return { tabId };
+    }
+    case 'takeover.stop': {
+      const tabId = params.tabId as number;
+      if (tabId !== undefined) {
+        await sendOverlay(tabId, { mode: 'hidden' });
+      }
+      return { ok: true };
+    }
     case 'config.update': {
       const patch: Partial<StoredConfig> = {};
       if (typeof params.alias === 'string' && params.alias.trim()) {
@@ -640,19 +835,49 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
 
 async function setPaused(next: boolean): Promise<void> {
   paused = next;
-  if (paused) {
-    for (const tabId of controlledTabs) {
+  for (const tabId of controlledTabs) {
+    if (paused) {
       await chrome.tabs.sendMessage(tabId, { type: 'nya:abort' }).catch(() => {});
+      await sendOverlay(tabId, { mode: 'active', alias: config.alias, label: '已暂停', paused: true });
+    } else {
+      await sendOverlay(tabId, { mode: 'hidden' });
     }
   }
   pushStateToHub();
   broadcastState();
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return;
   void (async () => {
     switch (msg.type) {
+      case 'content:toggle_pause':
+        await setPaused(!paused);
+        sendResponse({ ok: true, paused });
+        break;
+      case 'content:takeover_resolved':
+        sendHub({
+          type: 'ext:takeover_resolved',
+          takeoverId: String(msg.takeoverId || ''),
+          tabId: sender.tab?.id ?? 0,
+          resumed: Boolean(msg.resumed),
+          cancelled: !msg.resumed,
+        });
+        sendResponse({ ok: true });
+        break;
+      case 'popup:unpair':
+        await saveConfig({ token: undefined });
+        if (ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          ws = undefined;
+        }
+        await connectToHub();
+        sendResponse(await getPopupState());
+        break;
       case 'popup:get_state':
         sendResponse(await getPopupState());
         break;

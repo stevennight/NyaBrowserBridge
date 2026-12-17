@@ -7,7 +7,10 @@ interface PopupState {
   paused: boolean;
   lastError?: string;
   hubPort: number;
+  groupTabs: boolean;
+  domainRules: { protectSensitive: boolean; allowlist: string[]; blocklist: string[] };
   controlledTabs: Array<{ tabId: number; title: string; url: string }>;
+  extensionId: string;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -27,6 +30,14 @@ const pauseBtn = $<HTMLButtonElement>('pauseBtn');
 const tabsSection = $<HTMLElement>('tabsSection');
 const tabCount = $<HTMLSpanElement>('tabCount');
 const tabList = $<HTMLUListElement>('tabList');
+const protectSensitiveChk = $<HTMLInputElement>('protectSensitiveChk');
+const groupTabsChk = $<HTMLInputElement>('groupTabsChk');
+const hubPortInput = $<HTMLInputElement>('hubPortInput');
+const allowlistInput = $<HTMLInputElement>('allowlistInput');
+const blocklistInput = $<HTMLInputElement>('blocklistInput');
+const saveSettingsBtn = $<HTMLButtonElement>('saveSettingsBtn');
+const unpairBtn = $<HTMLButtonElement>('unpairBtn');
+const extIdLabel = $<HTMLSpanElement>('extIdLabel');
 
 let currentState: PopupState | undefined;
 
@@ -53,6 +64,19 @@ function render(state: PopupState): void {
   if (document.activeElement !== aliasInput) {
     aliasInput.value = state.alias || '';
   }
+
+  protectSensitiveChk.checked = state.domainRules?.protectSensitive ?? true;
+  groupTabsChk.checked = state.groupTabs ?? true;
+  if (document.activeElement !== hubPortInput) {
+    hubPortInput.value = String(state.hubPort || 43919);
+  }
+  if (document.activeElement !== allowlistInput) {
+    allowlistInput.value = (state.domainRules?.allowlist || []).join(', ');
+  }
+  if (document.activeElement !== blocklistInput) {
+    blocklistInput.value = (state.domainRules?.blocklist || []).join(', ');
+  }
+  extIdLabel.textContent = `ID: ${state.extensionId}`;
 
   if (state.connState === 'pending' && state.pairingCode) {
     pairingCard.classList.remove('hidden');
@@ -121,6 +145,37 @@ copyCodeBtn.addEventListener('click', () => {
     copyCodeBtn.textContent = '已复制';
     setTimeout(() => (copyCodeBtn.textContent = '复制'), 1200);
   });
+});
+
+function parseCsv(val: string): string[] {
+  return val
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+saveSettingsBtn.addEventListener('click', () => {
+  const port = Number(hubPortInput.value);
+  const portChanged = currentState && port !== currentState.hubPort;
+  send({
+    type: 'popup:update_settings',
+    hubPort: port > 0 && port < 65536 ? port : 43919,
+    groupTabs: groupTabsChk.checked,
+    domainRules: {
+      protectSensitive: protectSensitiveChk.checked,
+      allowlist: parseCsv(allowlistInput.value),
+      blocklist: parseCsv(blocklistInput.value),
+    },
+  });
+  saveSettingsBtn.textContent = '已保存';
+  setTimeout(() => (saveSettingsBtn.textContent = '保存设置'), 1200);
+  if (portChanged) {
+    setTimeout(() => send({ type: 'popup:reconnect' }), 150);
+  }
+});
+
+unpairBtn.addEventListener('click', () => {
+  send({ type: 'popup:unpair' });
 });
 
 chrome.runtime.onMessage.addListener((msg) => {

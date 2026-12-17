@@ -1,4 +1,5 @@
 import type { BatchAction, DualLocator, SnapshotElement } from '@nya/shared';
+import { StatusOverlay, type OverlayState } from './overlay';
 
 interface ContentSnapshotPayload {
   snapshotId: string;
@@ -24,6 +25,26 @@ let lastSnapshotId = '';
 let lastSnapshotOriginPath = '';
 const refMap = new Map<number, WeakRef<Element>>();
 let aborted = false;
+
+const overlay = new StatusOverlay({
+  onPauseClick: () => {
+    void chrome.runtime.sendMessage({ type: 'content:toggle_pause' });
+  },
+  onTakeoverResolve: (takeoverId, resumed) => {
+    overlay.render({ mode: 'hidden' });
+    void chrome.runtime.sendMessage({ type: 'content:takeover_resolved', takeoverId, resumed });
+  },
+});
+
+window.addEventListener(
+  'keydown',
+  (e) => {
+    if (e.altKey && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
+      void chrome.runtime.sendMessage({ type: 'content:toggle_pause' });
+    }
+  },
+  true
+);
 
 const INTERACTIVE_SELECTOR = [
   'a[href]',
@@ -661,6 +682,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
     loc.element.setAttribute('data-nya-upload-target', '1');
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === 'nya:overlay') {
+    overlay.render(msg.state as OverlayState);
     sendResponse({ ok: true });
     return;
   }
