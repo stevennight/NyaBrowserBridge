@@ -270,10 +270,88 @@ function formatElementLine(item: SnapshotElement): string {
   if (item.checked !== undefined) parts.push(`checked=${item.checked}`);
   if (item.value !== undefined) parts.push(`val=${JSON.stringify(item.value)}`);
   if (item.disabled) parts.push('disabled');
+  if (item.context) parts.push(`in=${JSON.stringify(item.context)}`);
   if (item.href) parts.push(`href=${JSON.stringify(item.href)}`);
   if (item.inShadow) parts.push('(shadow)');
   if (item.framePath) parts.push(`(frame:${item.framePath})`);
   return parts.join(' ');
+}
+
+function getContainerContext(el: Element, ownLabel: string): string {
+  const ownLower = ownLabel.trim().toLowerCase();
+  const isUseful = (raw: string): boolean => {
+    const t = raw.trim();
+    if (!t || t.length > 48) return false;
+    if (t.toLowerCase() === ownLower) return false;
+    return true;
+  };
+
+  let cur: Element | null = el.parentElement;
+  for (let depth = 0; depth < 6 && cur; depth++, cur = cur.parentElement) {
+    const tag = cur.tagName;
+    if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN') break;
+
+    // 1. Table row: prefer first non-empty non-button cell (td/th)
+    if (tag === 'TR' || cur.getAttribute('role') === 'row') {
+      const cells = cur.querySelectorAll(':scope > th, :scope > td, :scope > [role="cell"], :scope > [role="rowheader"]');
+      for (const cell of cells) {
+        if (cell.contains(el)) continue;
+        const txt = cleanText((cell as HTMLElement).innerText || cell.textContent, 28);
+        if (isUseful(txt)) return txt;
+      }
+      break;
+    }
+
+    // 2. Explicit heading or title/name element inside a compact card/item container
+    const heading = cur.querySelector(
+      'h1, h2, h3, h4, h5, h6, [class*="item-name"], [class*="title"], [class*="name"], [data-title]'
+    );
+    if (heading && !heading.contains(el) && !el.contains(heading)) {
+      const txt = cleanText((heading as HTMLElement).innerText || heading.textContent, 28);
+      if (isUseful(txt)) return txt;
+    }
+
+    // 3. Semantic card / listitem / fieldset / dialog boundary
+    if (tag === 'FIELDSET') {
+      const legend = cur.querySelector(':scope > legend');
+      if (legend) {
+        const txt = cleanText(legend.textContent, 28);
+        if (isUseful(txt)) return txt;
+      }
+      break;
+    }
+    if (tag === 'ARTICLE' || tag === 'LI' || cur.getAttribute('role') === 'listitem') {
+      // Grab first short direct text snippet excluding interactive descendants.
+      const clone = cur.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('button, input, select, textarea, script, style').forEach((n) => n.remove());
+      const firstLine = (clone.textContent || '')
+        .split(/\n+/)
+        .map((s) => s.replace(/\s+/g, ' ').trim())
+        .find((s) => isUseful(s));
+      if (firstLine) return cleanText(firstLine, 28);
+      break;
+    }
+  }
+  return '';
+}
+
+function attachDuplicateContexts(items: SnapshotElement[], domNodes: Element[]): void {
+  const sig = (item: SnapshotElement) =>
+    `${item.tag}|${item.type || ''}|${(item.ariaLabel || item.text || '').toLowerCase()}|${(item.placeholder || '').toLowerCase()}`;
+
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const k = sig(item);
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if ((counts.get(sig(item)) || 0) < 2) continue;
+    const own = item.ariaLabel || item.text || item.placeholder || '';
+    const ctx = getContainerContext(domNodes[i], own);
+    if (ctx) item.context = ctx;
+  }
 }
 
 function cleanHref(raw: string, maxLen = 48): string {
@@ -309,6 +387,7 @@ function captureSnapshot(
     max: maxElements * 3,
   });
   const elements: SnapshotElement[] = [];
+  const elementNodes: Element[] = [];
   let truncated = false;
 
   for (const { el, inShadow, framePath } of candidates) {
@@ -378,7 +457,10 @@ function captureSnapshot(
 
     refMap.set(ref, new WeakRef(el));
     elements.push(item);
+    elementNodes.push(el);
   }
+
+  attachDuplicateContexts(elements, elementNodes);
 
   const lines = elements.map(formatElementLine);
   if (truncated) {
@@ -648,6 +730,65 @@ function getTopViewportRect(el: Element): { x: number; y: number; width: number;
   return { x, y, width: r.width, height: r.height };
 }
 
+const KEY_MAP: Record<string, { key: string; code: string; keyCode: number }> = {
+  enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
+  tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+  escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  esc: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+  delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+  space: { key: ' ', code: 'Space', keyCode: 32 },
+  ' ': { key: ' ', code: 'Space', keyCode: 32 },
+  arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+  arrowright: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+  home: { key: 'Home', code: 'Home', keyCode: 36 },
+  end: { key: 'End', code: 'End', keyCode: 35 },
+  pageup: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
+  pagedown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+};
+
+function parseKeySpec(spec: string): {
+  key: string;
+  code: string;
+  keyCode: number;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+} {
+  const parts = spec.split('+');
+  const mainRaw = parts.pop() || 'Enter';
+  const mods = new Set(parts.map((p) => p.trim().toLowerCase()));
+  const ctrlKey = mods.has('control') || mods.has('ctrl');
+  const shiftKey = mods.has('shift');
+  const altKey = mods.has('alt') || mods.has('option');
+  const metaKey = mods.has('meta') || mods.has('cmd') || mods.has('command');
+
+  const lower = mainRaw.toLowerCase();
+  const mapped = KEY_MAP[lower];
+  if (mapped) {
+    return { ...mapped, ctrlKey, shiftKey, altKey, metaKey };
+  }
+  if (/^f([1-9]|1[0-2])$/i.test(mainRaw)) {
+    const n = Number(mainRaw.slice(1));
+    return { key: `F${n}`, code: `F${n}`, keyCode: 111 + n, ctrlKey, shiftKey, altKey, metaKey };
+  }
+  if (mainRaw.length === 1) {
+    const ch = mainRaw;
+    if (/[a-zA-Z]/.test(ch)) {
+      const upper = ch.toUpperCase();
+      return { key: ch, code: `Key${upper}`, keyCode: upper.charCodeAt(0), ctrlKey, shiftKey, altKey, metaKey };
+    }
+    if (/[0-9]/.test(ch)) {
+      return { key: ch, code: `Digit${ch}`, keyCode: ch.charCodeAt(0), ctrlKey, shiftKey, altKey, metaKey };
+    }
+    return { key: ch, code: '', keyCode: ch.charCodeAt(0), ctrlKey, shiftKey, altKey, metaKey };
+  }
+  return { key: mainRaw, code: mainRaw, keyCode: 0, ctrlKey, shiftKey, altKey, metaKey };
+}
+
 const OP_VERBS: Record<string, string> = {
   click: '点击',
   fill: '输入',
@@ -693,7 +834,8 @@ async function executeStep(
   }
 
   if (action.op === 'press') {
-    const key = action.key ?? action.value ?? 'Enter';
+    const rawKey = action.key ?? action.value ?? 'Enter';
+    const parsed = parseKeySpec(rawKey);
     let target: Element = document.activeElement || document.body;
     if (action.ref !== undefined || action.selector || action.role || action.text) {
       const res = locateElement(action, snapshotId);
@@ -701,12 +843,34 @@ async function executeStep(
       target = res.element;
       (target as HTMLElement).focus?.();
     }
-    const opts = { key, bubbles: true, cancelable: true, composed: true };
-    target.dispatchEvent(new KeyboardEvent('keydown', opts));
-    target.dispatchEvent(new KeyboardEvent('keypress', opts));
-    target.dispatchEvent(new KeyboardEvent('keyup', opts));
+    const view = target.ownerDocument?.defaultView || window;
+    const baseOpts: KeyboardEventInit = {
+      key: parsed.key,
+      code: parsed.code,
+      keyCode: parsed.keyCode,
+      which: parsed.keyCode,
+      ctrlKey: parsed.ctrlKey,
+      shiftKey: parsed.shiftKey,
+      altKey: parsed.altKey,
+      metaKey: parsed.metaKey,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view,
+    };
+    const keydownNotCanceled = target.dispatchEvent(new KeyboardEvent('keydown', baseOpts));
+    if (parsed.key === 'Enter' || parsed.key.length === 1) {
+      target.dispatchEvent(
+        new KeyboardEvent('keypress', { ...baseOpts, charCode: parsed.keyCode })
+      );
+    }
+    target.dispatchEvent(new KeyboardEvent('keyup', baseOpts));
     if (
-      key === 'Enter' &&
+      keydownNotCanceled &&
+      parsed.key === 'Enter' &&
+      !parsed.ctrlKey &&
+      !parsed.metaKey &&
+      !parsed.shiftKey &&
       (target.tagName === 'INPUT' ||
         (target.tagName === 'TEXTAREA' &&
           (target.getAttribute('role') === 'combobox' ||
@@ -716,7 +880,7 @@ async function executeStep(
       const form = target.closest('form');
       if (form) form.requestSubmit?.();
     }
-    return { ok: true, detail: `Pressed ${key}` };
+    return { ok: true, detail: `Pressed ${rawKey}` };
   }
 
   const located = locateElement(action, snapshotId);

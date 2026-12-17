@@ -44,6 +44,8 @@ export interface SnapshotElement {
   disabled?: boolean;
   href?: string;
   options?: string[];
+  /** Nearest card/row/heading label attached only when multiple controls share the same label */
+  context?: string;
   framePath?: string;
   inShadow?: boolean;
 }
