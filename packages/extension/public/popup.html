@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NyaBrowserBridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="" class="logo" />
+          <div>
+            <div class="title">NyaBrowserBridge</div>
+            <div class="status-row">
+              <span id="statusDot" class="dot"></span>
+              <span id="statusText" class="status-text">连接中…</span>
+            </div>
+          </div>
+        </div>
+        <button id="reconnectBtn" class="icon-btn" title="重新连接">↻</button>
+      </header>
+
+      <section class="card">
+        <label class="label" for="aliasInput">浏览器别名</label>
+        <div class="alias-row">
+          <input id="aliasInput" type="text" placeholder="例如 admin / buyer" maxlength="32" />
+          <button id="saveAliasBtn" class="btn secondary">保存</button>
+        </div>
+      </section>
+
+      <section id="pairingCard" class="card pairing hidden">
+        <div class="label">首次配对码</div>
+        <div class="code-row">
+          <span id="pairingCode" class="code">------</span>
+          <button id="copyCodeBtn" class="btn secondary">复制</button>
+          <button id="refreshCodeBtn" class="icon-btn" title="刷新配对码">↻</button>
+        </div>
+        <p class="hint">在 Antigravity 对话中发送此配对码或调用 <code>nya_pair</code> 完成授权，之后将永久自动重连。</p>
+      </section>
+
+      <section id="errorBox" class="error-box hidden"></section>
+
+      <section id="controlsSection" class="card hidden">
+        <button id="pauseBtn" class="btn primary full">暂停 / 人工接管</button>
+      </section>
+
+      <section id="tabsSection" class="card hidden">
+        <div class="label">受控标签页 (<span id="tabCount">0</span>)</div>
+        <ul id="tabList" class="tab-list"></ul>
+      </section>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

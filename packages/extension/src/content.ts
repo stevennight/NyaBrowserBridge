@@ -1,0 +1,667 @@
+import type { BatchAction, DualLocator, SnapshotElement } from '@nya/shared';
+
+interface ContentSnapshotPayload {
+  snapshotId: string;
+  url: string;
+  title: string;
+  timestamp: number;
+  elementCount: number;
+  truncated: boolean;
+  elements: SnapshotElement[];
+  textBody: string;
+}
+
+interface StepExecResponse {
+  ok: boolean;
+  detail?: string;
+  error?: string;
+  staleSnapshot?: boolean;
+  needsCdpText?: string;
+}
+
+let snapshotCounter = 0;
+let lastSnapshotId = '';
+let lastSnapshotOriginPath = '';
+const refMap = new Map<number, WeakRef<Element>>();
+let aborted = false;
+
+const INTERACTIVE_SELECTOR = [
+  'a[href]',
+  'button',
+  'input:not([type="hidden"])',
+  'textarea',
+  'select',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="textbox"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="combobox"]',
+  '[role="listbox"]',
+  '[role="switch"]',
+  '[role="option"]',
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[onclick]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+function getOriginPath(): string {
+  try {
+    const u = new URL(window.location.href);
+    return u.origin + u.pathname;
+  } catch {
+    return window.location.href;
+  }
+}
+
+function isVisible(el: Element): boolean {
+  const htmlEl = el as HTMLElement;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  if (parseFloat(style.opacity || '1') === 0) return false;
+  if (htmlEl.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 || rect.height > 0;
+}
+
+function cleanText(raw: string | null | undefined, maxLen = 80): string {
+  if (!raw) return '';
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return collapsed.slice(0, maxLen - 1) + '…';
+}
+
+function getAssociatedLabel(el: Element): string {
+  const ariaLabel = el.getAttribute('aria-label');
+  if (ariaLabel) return cleanText(ariaLabel, 60);
+
+  const labelledBy = el.getAttribute('aria-labelledby');
+  if (labelledBy) {
+    const parts = labelledBy
+      .split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent?.trim())
+      .filter(Boolean);
+    if (parts.length > 0) return cleanText(parts.join(' '), 60);
+  }
+
+  const id = el.getAttribute('id');
+  if (id) {
+    const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+    if (lbl?.textContent) return cleanText(lbl.textContent, 60);
+  }
+
+  const parentLabel = el.closest('label');
+  if (parentLabel) {
+    const clone = parentLabel.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('input,select,textarea').forEach((n) => n.remove());
+    const t = cleanText(clone.textContent, 60);
+    if (t) return t;
+  }
+
+  return '';
+}
+
+function formatElementLine(item: SnapshotElement): string {
+  const parts: string[] = [`[${item.ref}]`];
+  let head = item.tag;
+  if (item.type && item.tag === 'input') head += `[${item.type}]`;
+  if (item.role && item.role !== item.tag) head += `[role=${item.role}]`;
+  parts.push(head);
+
+  const label = item.ariaLabel || item.text;
+  if (label) parts.push(JSON.stringify(label));
+  if (item.placeholder) parts.push(`placeholder=${JSON.stringify(item.placeholder)}`);
+  if (item.name) parts.push(`name=${JSON.stringify(item.name)}`);
+  if (item.options && item.options.length > 0) {
+    parts.push(`options=${JSON.stringify(item.options.slice(0, 12))}`);
+  }
+  if (item.checked !== undefined) parts.push(`checked=${item.checked}`);
+  if (item.value !== undefined) parts.push(`val=${JSON.stringify(item.value)}`);
+  if (item.disabled) parts.push('disabled');
+  if (item.href) parts.push(`href=${JSON.stringify(item.href)}`);
+  return parts.join(' ');
+}
+
+function captureSnapshot(scopeSelector?: string, maxElements = 200): ContentSnapshotPayload {
+  const root: ParentNode = scopeSelector
+    ? document.querySelector(scopeSelector) ?? document
+    : document;
+
+  refMap.clear();
+  snapshotCounter += 1;
+  lastSnapshotId = `snap_${snapshotCounter}`;
+  lastSnapshotOriginPath = getOriginPath();
+
+  const candidates = Array.from(root.querySelectorAll(INTERACTIVE_SELECTOR));
+  const elements: SnapshotElement[] = [];
+  let truncated = false;
+
+  for (const el of candidates) {
+    if (!isVisible(el)) continue;
+    if (elements.length >= maxElements) {
+      truncated = true;
+      break;
+    }
+
+    const ref = elements.length + 1;
+    refMap.set(ref, new WeakRef(el));
+
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || undefined;
+    const htmlInput = el as HTMLInputElement;
+    const htmlSelect = el as HTMLSelectElement;
+    const htmlAnchor = el as HTMLAnchorElement;
+    const isContentEditable = (el as HTMLElement).isContentEditable;
+
+    const item: SnapshotElement = {
+      ref,
+      tag: isContentEditable && tag !== 'input' && tag !== 'textarea' ? 'contenteditable' : tag,
+      role,
+    };
+
+    const label = getAssociatedLabel(el);
+    if (label) item.ariaLabel = label;
+
+    if (tag === 'input') {
+      item.type = (htmlInput.type || 'text').toLowerCase();
+      if (htmlInput.placeholder) item.placeholder = cleanText(htmlInput.placeholder, 60);
+      if (htmlInput.name) item.name = cleanText(htmlInput.name, 40);
+      if (item.type === 'checkbox' || item.type === 'radio') {
+        item.checked = htmlInput.checked;
+      } else if (item.type === 'password') {
+        item.value = htmlInput.value ? '•••' : '';
+      } else {
+        item.value = cleanText(htmlInput.value, 60);
+      }
+      if (htmlInput.disabled) item.disabled = true;
+    } else if (tag === 'textarea') {
+      const ta = el as HTMLTextAreaElement;
+      if (ta.placeholder) item.placeholder = cleanText(ta.placeholder, 60);
+      if (ta.name) item.name = cleanText(ta.name, 40);
+      item.value = cleanText(ta.value, 60);
+      if (ta.disabled) item.disabled = true;
+    } else if (tag === 'select') {
+      if (htmlSelect.name) item.name = cleanText(htmlSelect.name, 40);
+      item.options = Array.from(htmlSelect.options).map((o) => cleanText(o.text, 40));
+      const selected = htmlSelect.options[htmlSelect.selectedIndex];
+      item.value = selected ? cleanText(selected.text, 40) : '';
+      if (htmlSelect.disabled) item.disabled = true;
+    } else if (isContentEditable) {
+      item.value = cleanText(el.textContent, 60);
+    } else {
+      const txt = cleanText((el as HTMLElement).innerText || el.textContent, 80);
+      if (txt) item.text = txt;
+      if (tag === 'a' && htmlAnchor.href) {
+        const href = el.getAttribute('href') || '';
+        if (href && !href.startsWith('javascript:')) {
+          item.href = cleanText(href, 80);
+        }
+      }
+      if ((el as HTMLButtonElement).disabled) item.disabled = true;
+    }
+
+    elements.push(item);
+  }
+
+  const lines = elements.map(formatElementLine);
+  if (truncated) {
+    lines.push(`... (truncated at ${maxElements} elements; pass scopeSelector to narrow)`);
+  }
+
+  return {
+    snapshotId: lastSnapshotId,
+    url: window.location.href,
+    title: document.title,
+    timestamp: Date.now(),
+    elementCount: elements.length,
+    truncated,
+    elements,
+    textBody: lines.join('\n'),
+  };
+}
+
+function getImplicitRole(el: Element): string {
+  const explicit = el.getAttribute('role');
+  if (explicit) return explicit.toLowerCase();
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'button') return 'button';
+  if (tag === 'a' && el.hasAttribute('href')) return 'link';
+  if (tag === 'textarea') return 'textbox';
+  if (tag === 'select') return 'combobox';
+  if (tag === 'input') {
+    const t = ((el as HTMLInputElement).type || 'text').toLowerCase();
+    if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
+    if (t === 'checkbox') return 'checkbox';
+    if (t === 'radio') return 'radio';
+    return 'textbox';
+  }
+  return '';
+}
+
+function textMatches(haystack: string, needle: string, exact = false): boolean {
+  const h = haystack.replace(/\s+/g, ' ').trim();
+  const n = needle.replace(/\s+/g, ' ').trim();
+  if (!n) return false;
+  return exact ? h === n : h.toLowerCase().includes(n.toLowerCase());
+}
+
+function locateElement(
+  loc: DualLocator,
+  expectedSnapshotId?: string
+): { element?: Element; error?: string; staleSnapshot?: boolean } {
+  if (loc.ref !== undefined) {
+    if (expectedSnapshotId && expectedSnapshotId !== lastSnapshotId) {
+      return {
+        error: `Stale snapshotId "${expectedSnapshotId}" (current is "${lastSnapshotId || 'none'}").`,
+        staleSnapshot: true,
+      };
+    }
+    if (lastSnapshotOriginPath && getOriginPath() !== lastSnapshotOriginPath) {
+      return {
+        error: `Page navigated since snapshot "${lastSnapshotId}". Ref [${loc.ref}] is stale.`,
+        staleSnapshot: true,
+      };
+    }
+    const el = refMap.get(loc.ref)?.deref();
+    if (!el || !el.isConnected) {
+      return {
+        error: `Element ref [${loc.ref}] is no longer attached to the DOM.`,
+        staleSnapshot: true,
+      };
+    }
+    return { element: el };
+  }
+
+  let matches: Element[] = [];
+
+  if (loc.selector) {
+    try {
+      matches = Array.from(document.querySelectorAll(loc.selector)).filter(isVisible);
+      if (matches.length === 0) {
+        matches = Array.from(document.querySelectorAll(loc.selector));
+      }
+    } catch (err) {
+      return { error: `Invalid CSS selector "${loc.selector}": ${String(err)}` };
+    }
+  } else {
+    const pool = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR)).filter(isVisible);
+    matches = pool;
+  }
+
+  if (loc.role) {
+    const targetRole = loc.role.toLowerCase();
+    matches = matches.filter((el) => getImplicitRole(el) === targetRole);
+  }
+
+  if (loc.placeholder) {
+    matches = matches.filter((el) => {
+      const ph = (el as HTMLInputElement).placeholder || el.getAttribute('placeholder') || '';
+      return textMatches(ph, loc.placeholder!, loc.exact);
+    });
+  }
+
+  if (loc.label) {
+    matches = matches.filter((el) => textMatches(getAssociatedLabel(el), loc.label!, loc.exact));
+  }
+
+  if (loc.text) {
+    const filtered = matches.filter((el) => {
+      const t = (el as HTMLElement).innerText || el.textContent || getAssociatedLabel(el) || '';
+      const val = (el as HTMLInputElement).value || '';
+      return textMatches(t, loc.text!, loc.exact) || textMatches(val, loc.text!, loc.exact);
+    });
+    if (filtered.length === 0 && !loc.selector && !loc.role && !loc.placeholder && !loc.label) {
+      // Fallback: search visible elements on the page for plain text match.
+      const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const el = node as Element;
+        if (!isVisible(el)) continue;
+        if (el.children.length > 0 && el.tagName !== 'BUTTON' && el.tagName !== 'A') continue;
+        const txt = (el as HTMLElement).innerText || el.textContent || '';
+        if (textMatches(txt, loc.text!, loc.exact)) {
+          filtered.push(el);
+        }
+      }
+    }
+    matches = filtered;
+  }
+
+  if (matches.length === 0) {
+    return { error: `No element matched locator: ${JSON.stringify(loc)}` };
+  }
+
+  const idx = loc.index ?? 0;
+  if (idx >= matches.length) {
+    return { error: `Matched ${matches.length} element(s), but index ${idx} is out of range.` };
+  }
+
+  return { element: matches[idx] };
+}
+
+/**
+ * Set input/textarea/select value via native prototype setter so React, Vue,
+ * Angular and Svelte controlled components update their internal state.
+ */
+function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const proto =
+    el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (descriptor?.set) {
+    descriptor.set.call(el, value);
+  } else {
+    el.value = value;
+  }
+}
+
+function setNativeChecked(el: HTMLInputElement, checked: boolean): void {
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+  if (descriptor?.set) {
+    descriptor.set.call(el, checked);
+  } else {
+    el.checked = checked;
+  }
+}
+
+function setNativeSelectValue(el: HTMLSelectElement, value: string): boolean {
+  const options = Array.from(el.options);
+  const byValue = options.find((o) => o.value === value);
+  const byText = options.find((o) => o.text.trim() === value.trim());
+  const byTextCi = options.find((o) => o.text.trim().toLowerCase() === value.trim().toLowerCase());
+  const chosen = byValue ?? byText ?? byTextCi;
+  if (!chosen) return false;
+
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+  if (descriptor?.set) {
+    descriptor.set.call(el, chosen.value);
+  } else {
+    el.value = chosen.value;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  return true;
+}
+
+function dispatchFillEvents(el: Element, value: string): void {
+  const opts = { bubbles: true, composed: true, cancelable: true };
+  el.dispatchEvent(new FocusEvent('focus', { bubbles: false, composed: true }));
+  el.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+  el.dispatchEvent(new KeyboardEvent('keydown', { ...opts, key: value.slice(-1) || 'Unidentified' }));
+  try {
+    el.dispatchEvent(
+      new InputEvent('beforeinput', { ...opts, data: value, inputType: 'insertReplacementText' })
+    );
+  } catch {
+    // ignore
+  }
+  try {
+    el.dispatchEvent(
+      new InputEvent('input', { bubbles: true, composed: true, data: value, inputType: 'insertReplacementText' })
+    );
+  } catch {
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  }
+  el.dispatchEvent(new KeyboardEvent('keyup', { ...opts, key: value.slice(-1) || 'Unidentified' }));
+  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
+async function waitForCondition(action: BatchAction): Promise<StepExecResponse> {
+  const timeoutMs = Math.min(action.timeoutMs ?? 5_000, 30_000);
+  const start = Date.now();
+  const wantHidden = Boolean(action.hidden);
+
+  while (Date.now() - start <= timeoutMs) {
+    if (aborted) return { ok: false, error: 'Aborted by user pause' };
+
+    const hasLocator =
+      action.ref !== undefined ||
+      Boolean(action.selector) ||
+      Boolean(action.role) ||
+      Boolean(action.placeholder) ||
+      Boolean(action.label);
+
+    let found = false;
+    if (hasLocator) {
+      const res = locateElement(action);
+      found = Boolean(res.element && isVisible(res.element));
+    } else if (action.text) {
+      const bodyText = document.body?.innerText || document.documentElement?.textContent || '';
+      found = textMatches(bodyText, action.text, action.exact);
+    } else {
+      return { ok: false, error: 'wait_for requires text, selector, role, label, placeholder, or ref.' };
+    }
+
+    if ((wantHidden && !found) || (!wantHidden && found)) {
+      return { ok: true, detail: wantHidden ? 'Condition disappeared' : 'Condition met' };
+    }
+
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  return {
+    ok: false,
+    error: `Timed out after ${timeoutMs}ms waiting for ${wantHidden ? 'disappearance of ' : ''}${action.text || action.selector || action.role || 'element'}`,
+  };
+}
+
+async function executeStep(action: BatchAction, snapshotId?: string): Promise<StepExecResponse> {
+  if (aborted) return { ok: false, error: 'Aborted by user pause' };
+
+  if (action.op === 'sleep') {
+    const ms = Math.min(action.ms ?? 250, 15_000);
+    await new Promise((r) => setTimeout(r, ms));
+    return { ok: !aborted, error: aborted ? 'Aborted by user pause' : undefined };
+  }
+
+  if (action.op === 'wait_for') {
+    return waitForCondition(action);
+  }
+
+  if (action.op === 'scroll') {
+    const amount = action.amount ?? 500;
+    const dir = action.direction ?? 'down';
+    const dx = dir === 'left' ? -amount : dir === 'right' ? amount : 0;
+    const dy = dir === 'up' ? -amount : dir === 'down' ? amount : 0;
+    if (action.ref !== undefined || action.selector) {
+      const res = locateElement(action, snapshotId);
+      if (!res.element) return { ok: false, error: res.error, staleSnapshot: res.staleSnapshot };
+      res.element.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    } else {
+      window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    }
+    return { ok: true, detail: `Scrolled ${dir} ${amount}px` };
+  }
+
+  if (action.op === 'press') {
+    const key = action.key ?? action.value ?? 'Enter';
+    let target: Element = document.activeElement || document.body;
+    if (action.ref !== undefined || action.selector || action.role || action.text) {
+      const res = locateElement(action, snapshotId);
+      if (!res.element) return { ok: false, error: res.error, staleSnapshot: res.staleSnapshot };
+      target = res.element;
+      (target as HTMLElement).focus?.();
+    }
+    const opts = { key, bubbles: true, cancelable: true, composed: true };
+    target.dispatchEvent(new KeyboardEvent('keydown', opts));
+    target.dispatchEvent(new KeyboardEvent('keypress', opts));
+    target.dispatchEvent(new KeyboardEvent('keyup', opts));
+    if (key === 'Enter' && target.tagName === 'INPUT') {
+      const form = target.closest('form');
+      if (form) form.requestSubmit?.();
+    }
+    return { ok: true, detail: `Pressed ${key}` };
+  }
+
+  const located = locateElement(action, snapshotId);
+  if (!located.element) {
+    return { ok: false, error: located.error, staleSnapshot: located.staleSnapshot };
+  }
+  const el = located.element as HTMLElement;
+  el.scrollIntoView?.({ block: 'center', inline: 'center', behavior: 'instant' });
+
+  if (action.op === 'click') {
+    el.focus?.();
+    const mouseOpts = { bubbles: true, cancelable: true, composed: true, view: window };
+    el.dispatchEvent(new PointerEvent('pointerdown', mouseOpts));
+    el.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
+    el.dispatchEvent(new PointerEvent('pointerup', mouseOpts));
+    el.dispatchEvent(new MouseEvent('mouseup', mouseOpts));
+    el.click();
+    return { ok: true, detail: `Clicked <${el.tagName.toLowerCase()}>` };
+  }
+
+  if (action.op === 'hover') {
+    const mouseOpts = { bubbles: true, cancelable: true, composed: true, view: window };
+    el.dispatchEvent(new PointerEvent('pointerover', mouseOpts));
+    el.dispatchEvent(new MouseEvent('mouseover', mouseOpts));
+    el.dispatchEvent(new PointerEvent('pointerenter', { ...mouseOpts, bubbles: false }));
+    el.dispatchEvent(new MouseEvent('mouseenter', { ...mouseOpts, bubbles: false }));
+    return { ok: true, detail: `Hovered <${el.tagName.toLowerCase()}>` };
+  }
+
+  if (action.op === 'clear') {
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      el.focus();
+      setNativeValue(el, '');
+      dispatchFillEvents(el, '');
+      return { ok: true };
+    }
+    if (el.isContentEditable) {
+      el.focus();
+      el.textContent = '';
+      dispatchFillEvents(el, '');
+      return { ok: true };
+    }
+    return { ok: false, error: `Element <${el.tagName.toLowerCase()}> cannot be cleared.` };
+  }
+
+  if (action.op === 'fill') {
+    const val = action.value ?? '';
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      el.focus();
+      setNativeValue(el, val);
+      dispatchFillEvents(el, val);
+      return { ok: true, detail: `Filled ${val.length} chars` };
+    }
+    if (el instanceof HTMLSelectElement) {
+      const ok = setNativeSelectValue(el, val);
+      return ok ? { ok: true } : { ok: false, error: `Option "${val}" not found in <select>.` };
+    }
+    if (el.isContentEditable) {
+      el.focus();
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      const inserted = document.execCommand?.('insertText', false, val);
+      if (inserted) {
+        return { ok: true, detail: `Filled contenteditable (${val.length} chars)` };
+      }
+      return { ok: true, needsCdpText: val };
+    }
+    return { ok: false, error: `Element <${el.tagName.toLowerCase()}> is not editable.` };
+  }
+
+  if (action.op === 'select') {
+    if (!(el instanceof HTMLSelectElement)) {
+      return { ok: false, error: `Element <${el.tagName.toLowerCase()}> is not a <select>.` };
+    }
+    const val = action.value ?? '';
+    const ok = setNativeSelectValue(el, val);
+    return ok ? { ok: true, detail: `Selected "${val}"` } : { ok: false, error: `Option "${val}" not found.` };
+  }
+
+  if (action.op === 'check' || action.op === 'uncheck') {
+    const want = action.op === 'check';
+    if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+      if (el.checked !== want) {
+        setNativeChecked(el, want);
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      }
+      return { ok: true };
+    }
+    if (el.getAttribute('role') === 'checkbox' || el.getAttribute('role') === 'switch') {
+      const current = el.getAttribute('aria-checked') === 'true';
+      if (current !== want) el.click();
+      return { ok: true };
+    }
+    return { ok: false, error: `Element <${el.tagName.toLowerCase()}> is not checkable.` };
+  }
+
+  return { ok: false, error: `Unsupported content step op: ${action.op}` };
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'nya:ping') {
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === 'nya:abort') {
+    aborted = true;
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === 'nya:reset_abort') {
+    aborted = false;
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === 'nya:snapshot') {
+    try {
+      const snap = captureSnapshot(msg.scopeSelector, msg.maxElements);
+      sendResponse({ ok: true, snapshot: snap });
+    } catch (err) {
+      sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
+  if (msg.type === 'nya:step') {
+    void executeStep(msg.action as BatchAction, msg.snapshotId as string | undefined).then(
+      (res) => sendResponse(res),
+      (err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    );
+    return true;
+  }
+
+  if (msg.type === 'nya:get_rect') {
+    const loc = locateElement({ ref: msg.ref, selector: msg.selector });
+    if (!loc.element) {
+      sendResponse({ ok: false, error: loc.error });
+      return;
+    }
+    loc.element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const r = loc.element.getBoundingClientRect();
+    sendResponse({
+      ok: true,
+      rect: { x: r.x, y: r.y, width: r.width, height: r.height, dpr: window.devicePixelRatio || 1 },
+    });
+    return;
+  }
+
+  if (msg.type === 'nya:mark_upload') {
+    document.querySelectorAll('[data-nya-upload-target]').forEach((n) => {
+      n.removeAttribute('data-nya-upload-target');
+    });
+    const loc = locateElement({ ref: msg.ref, selector: msg.selector });
+    if (!loc.element) {
+      sendResponse({ ok: false, error: loc.error });
+      return;
+    }
+    loc.element.setAttribute('data-nya-upload-target', '1');
+    sendResponse({ ok: true });
+    return;
+  }
+});
