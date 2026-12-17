@@ -361,11 +361,17 @@ export class StatusOverlay {
 
     if (state.mode === 'hidden') {
       this.currentTakeoverId = undefined;
+      if (state.instant) {
+        if (this.host) {
+          this.host.style.setProperty('display', 'none', 'important');
+        }
+        return;
+      }
       this.lastMode = 'hidden';
       this.clearPointer();
       this.borderEl?.classList.remove('visible', 'paused');
       if (this.barWrap) this.barWrap.innerHTML = '';
-      const teardown = () => {
+      this.hideTimer = setTimeout(() => {
         if (this.host) {
           this.host.remove();
           this.host = undefined;
@@ -379,16 +385,14 @@ export class StatusOverlay {
           this.lastX = -100;
           this.lastY = -100;
         }
-      };
-      if (state.instant) {
-        teardown();
-      } else {
-        this.hideTimer = setTimeout(teardown, 220);
-      }
+      }, 220);
       return;
     }
 
     if (!this.ensureMounted() || !this.barWrap || !this.borderEl) return;
+    if (this.host) {
+      this.host.style.removeProperty('display');
+    }
     const wasSameMode = this.lastMode === state.mode;
     this.lastMode = state.mode;
     this.barWrap.innerHTML = '';

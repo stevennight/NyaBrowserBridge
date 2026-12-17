@@ -904,7 +904,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === 'nya:overlay') {
-    overlay.render(msg.state as OverlayState);
+    const state = msg.state as OverlayState;
+    overlay.render(state);
+    if (state.mode === 'hidden' && state.instant) {
+      let replied = false;
+      const done = () => {
+        if (replied) return;
+        replied = true;
+        sendResponse({ ok: true });
+      };
+      // Wait for two painted frames so the GPU compositor commits the hidden state before screenshot.
+      const fallback = setTimeout(done, 100);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          clearTimeout(fallback);
+          done();
+        });
+      });
+      return true;
+    }
     sendResponse({ ok: true });
     return;
   }

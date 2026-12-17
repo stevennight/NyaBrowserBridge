@@ -809,14 +809,18 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
       const tabId = tab.id!;
       assertTabUrlAllowed(tab.url);
       const wasControlled = controlledTabs.has(tabId);
-      if (wasControlled) {
-        await sendOverlay(tabId, { mode: 'hidden', instant: true });
-      }
       const format: 'png' | 'jpeg' = params.format === 'jpeg' ? 'jpeg' : 'png';
       const quality = typeof params.quality === 'number' ? params.quality : 85;
       const fullPage = Boolean(params.fullPage);
       const selector = params.selector as string | undefined;
       const ref = params.ref as number | undefined;
+
+      // Focus tab first (for viewport capture) so rAF runs, then unconditionally hide overlay
+      // (even if it lingered from before a Service Worker reload) and wait for compositor flush.
+      const hideOverlayForShot = async () => {
+        await sendOverlay(tabId, { mode: 'hidden', instant: true });
+        await new Promise((r) => setTimeout(r, 40));
+      };
 
       try {
         if (!fullPage && !selector && ref === undefined) {
@@ -824,6 +828,7 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
           if (tab.windowId !== undefined) {
             await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
           }
+          await hideOverlayForShot();
           try {
             const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
               format,
@@ -856,6 +861,7 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
           };
         }
 
+        await hideOverlayForShot();
         const wasAttached = cdp.isAttached(tabId);
         try {
           return await cdp.captureScreenshot(tabId, { format, quality, fullPage, clip });
