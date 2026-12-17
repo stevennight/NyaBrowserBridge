@@ -29,6 +29,7 @@ interface StoredConfig {
   hubHost: string;
   hubPort: number;
   groupTabs: boolean;
+  showPointer: boolean;
   domainRules: DomainRules;
 }
 
@@ -40,6 +41,7 @@ let config: StoredConfig = {
   hubHost: DEFAULT_HUB_HOST,
   hubPort: DEFAULT_HUB_PORT,
   groupTabs: true,
+  showPointer: true,
   domainRules: { ...DEFAULT_DOMAIN_RULES },
 };
 
@@ -85,6 +87,7 @@ async function loadConfig(): Promise<StoredConfig> {
     'hubHost',
     'hubPort',
     'groupTabs',
+    'showPointer',
     'domainRules',
   ]);
   let dirty = false;
@@ -99,6 +102,7 @@ async function loadConfig(): Promise<StoredConfig> {
     hubHost: typeof raw.hubHost === 'string' ? raw.hubHost : DEFAULT_HUB_HOST,
     hubPort: typeof raw.hubPort === 'number' ? raw.hubPort : DEFAULT_HUB_PORT,
     groupTabs: typeof raw.groupTabs === 'boolean' ? raw.groupTabs : true,
+    showPointer: typeof raw.showPointer === 'boolean' ? raw.showPointer : true,
     domainRules: raw.domainRules
       ? {
           protectSensitive: raw.domainRules.protectSensitive ?? true,
@@ -163,6 +167,7 @@ async function getPopupState() {
     hubHost: config.hubHost,
     hubPort: config.hubPort,
     groupTabs: config.groupTabs,
+    showPointer: config.showPointer,
     domainRules: config.domainRules,
     controlledTabs: controlled,
     extensionId: chrome.runtime.id,
@@ -387,6 +392,54 @@ function assertTabUrlAllowed(url: string | undefined): void {
   }
 }
 
+function describeAction(action: BatchAction): string {
+  const target =
+    action.text ||
+    action.label ||
+    action.placeholder ||
+    (action.ref !== undefined ? `#${action.ref}` : '') ||
+    action.role ||
+    (action.selector ? action.selector.slice(0, 24) : '');
+  const quote = (s: string) => {
+    const t = s.length > 22 ? s.slice(0, 21) + '…' : s;
+    return `「${t}」`;
+  };
+  switch (action.op) {
+    case 'navigate': {
+      const u = action.url ?? action.value ?? '';
+      try {
+        return `正在打开 ${new URL(u).hostname}`;
+      } catch {
+        return '正在打开网页…';
+      }
+    }
+    case 'click':
+      return target ? `正在点击 ${quote(target)}` : '正在点击元素';
+    case 'fill':
+      return action.value ? `正在输入 ${quote(action.value)}` : '正在输入内容';
+    case 'select':
+      return action.value ? `正在选择 ${quote(action.value)}` : '正在选择下拉项';
+    case 'press':
+      return `正在按下 ${action.key ?? action.value ?? 'Enter'}`;
+    case 'scroll':
+      return `正在向${action.direction === 'up' ? '上' : action.direction === 'left' ? '左' : action.direction === 'right' ? '右' : '下'}滚动`;
+    case 'wait_for':
+      return target ? `正在等待 ${quote(target)}` : '正在等待页面就绪…';
+    case 'hover':
+      return target ? `正在悬停 ${quote(target)}` : '正在悬停元素';
+    case 'check':
+      return target ? `正在勾选 ${quote(target)}` : '正在勾选';
+    case 'uncheck':
+      return target ? `正在取消勾选 ${quote(target)}` : '正在取消勾选';
+    case 'clear':
+      return '正在清空输入框';
+    case 'sleep':
+      return '正在等待页面响应…';
+    default:
+      return `正在执行 ${action.op}`;
+  }
+}
+
 async function takeSnapshot(
   tabId: number,
   scopeSelector?: string,
@@ -397,6 +450,12 @@ async function takeSnapshot(
   assertTabUrlAllowed(tab.url);
   await markTabControlled(tab);
   await ensureContentScript(tab.id!);
+  await sendOverlay(tab.id!, {
+    mode: 'active',
+    alias: config.alias,
+    label: '正在读取页面结构…',
+    showBorder: config.showPointer,
+  });
 
   const res = await chrome.tabs.sendMessage(tab.id!, {
     type: 'nya:snapshot',
@@ -404,6 +463,7 @@ async function takeSnapshot(
     maxElements,
     includeAllFrames,
   });
+  await sendOverlay(tab.id!, { mode: 'hidden' });
   if (!res?.ok) throw new Error(res?.error || 'Snapshot failed');
 
   const s = res.snapshot;
@@ -524,6 +584,12 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
           results,
         };
       }
+      await sendOverlay(tabId, {
+        mode: 'active',
+        alias: config.alias,
+        label: `(${i + 1}/${actions.length}) ${describeAction(action)}`,
+        showBorder: config.showPointer,
+      });
       await chrome.tabs.update(tabId, { url: targetUrl });
       await waitForTabComplete(tabId, action.timeoutMs ?? 20_000);
       await ensureContentScript(tabId);
@@ -538,12 +604,13 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
     await sendOverlay(tabId, {
       mode: 'active',
       alias: config.alias,
-      label: `执行中 (${i + 1}/${actions.length}): ${action.op}`,
+      label: `(${i + 1}/${actions.length}) ${describeAction(action)}`,
       paused: false,
+      showBorder: config.showPointer,
     });
 
     const stepRes = await chrome.tabs
-      .sendMessage(tabId, { type: 'nya:step', action, snapshotId })
+      .sendMessage(tabId, { type: 'nya:step', action, snapshotId, showPointer: config.showPointer })
       .catch(async (err) => {
         const message = err instanceof Error ? err.message : String(err);
         // Clicking/pressing Enter often triggers immediate navigation, closing the old page's port.
@@ -756,46 +823,56 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
       const tab = await resolveTab(params.tabId as number | undefined);
       const tabId = tab.id!;
       assertTabUrlAllowed(tab.url);
+      await ensureContentScript(tabId).catch(() => {});
+      await sendOverlay(tabId, {
+        mode: 'active',
+        alias: config.alias,
+        label: '正在读取页面数据…',
+        showBorder: config.showPointer,
+      });
       const expression = String(params.expression || '');
       const awaitPromise = params.awaitPromise !== false;
       const useCdp = Boolean(params.useCdp);
 
-      if (useCdp) {
-        return cdp.evaluate(tabId, expression, awaitPromise);
-      }
-
       try {
-        const injected = await chrome.scripting.executeScript({
-          target: { tabId },
-          world: 'MAIN',
-          args: [expression, awaitPromise],
-          func: async (code: string, shouldAwait: boolean) => {
-            try {
-              const fn = new Function(`return (${code});`);
-              let val = fn();
-              if (shouldAwait && val && typeof val.then === 'function') {
-                val = await val;
-              }
-              return { ok: true, value: val };
-            } catch (err) {
-              return { ok: false, error: err instanceof Error ? err.message : String(err) };
-            }
-          },
-        });
-        const first = injected[0]?.result as EvalResult | undefined;
-        if (first) {
-          if (!first.ok && first.error && /unsafe-eval|Content Security Policy/i.test(first.error)) {
-            return cdp.evaluate(tabId, expression, awaitPromise);
-          }
-          return first;
+        if (useCdp) {
+          return await cdp.evaluate(tabId, expression, awaitPromise);
         }
-        return { ok: true, value: undefined } satisfies EvalResult;
-      } catch (err) {
-        // Fallback to CDP Runtime.evaluate when MAIN world injection fails.
-        return cdp.evaluate(tabId, expression, awaitPromise).catch(() => ({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        }));
+
+        try {
+          const injected = await chrome.scripting.executeScript({
+            target: { tabId },
+            world: 'MAIN',
+            args: [expression, awaitPromise],
+            func: async (code: string, shouldAwait: boolean) => {
+              try {
+                const fn = new Function(`return (${code});`);
+                let val = fn();
+                if (shouldAwait && val && typeof val.then === 'function') {
+                  val = await val;
+                }
+                return { ok: true, value: val };
+              } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) };
+              }
+            },
+          });
+          const first = injected[0]?.result as EvalResult | undefined;
+          if (first) {
+            if (!first.ok && first.error && /unsafe-eval|Content Security Policy/i.test(first.error)) {
+              return await cdp.evaluate(tabId, expression, awaitPromise);
+            }
+            return first;
+          }
+          return { ok: true, value: undefined } satisfies EvalResult;
+        } catch (err) {
+          return await cdp.evaluate(tabId, expression, awaitPromise).catch(() => ({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }));
+        }
+      } finally {
+        await sendOverlay(tabId, { mode: 'hidden' });
       }
     }
     case 'diagnostics': {
@@ -957,6 +1034,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           patch.hubPort = msg.hubPort;
         }
         if (typeof msg.groupTabs === 'boolean') patch.groupTabs = msg.groupTabs;
+      if (typeof msg.showPointer === 'boolean') patch.showPointer = msg.showPointer;
         if (msg.domainRules) patch.domainRules = msg.domainRules as DomainRules;
         await saveConfig(patch);
         if (patch.domainRules) {

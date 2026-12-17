@@ -8,6 +8,7 @@ interface PopupState {
   lastError?: string;
   hubPort: number;
   groupTabs: boolean;
+  showPointer: boolean;
   domainRules: { protectSensitive: boolean; allowlist: string[]; blocklist: string[] };
   controlledTabs: Array<{ tabId: number; title: string; url: string }>;
   extensionId: string;
@@ -31,6 +32,7 @@ const tabsSection = $<HTMLElement>('tabsSection');
 const tabCount = $<HTMLSpanElement>('tabCount');
 const tabList = $<HTMLUListElement>('tabList');
 const protectSensitiveChk = $<HTMLInputElement>('protectSensitiveChk');
+const showPointerChk = $<HTMLInputElement>('showPointerChk');
 const groupTabsChk = $<HTMLInputElement>('groupTabsChk');
 const hubPortInput = $<HTMLInputElement>('hubPortInput');
 const allowlistInput = $<HTMLInputElement>('allowlistInput');
@@ -66,6 +68,7 @@ function render(state: PopupState): void {
   }
 
   protectSensitiveChk.checked = state.domainRules?.protectSensitive ?? true;
+  showPointerChk.checked = state.showPointer ?? true;
   groupTabsChk.checked = state.groupTabs ?? true;
   if (document.activeElement !== hubPortInput) {
     hubPortInput.value = String(state.hubPort || 43919);
@@ -161,6 +164,7 @@ saveSettingsBtn.addEventListener('click', () => {
     type: 'popup:update_settings',
     hubPort: port > 0 && port < 65536 ? port : 43919,
     groupTabs: groupTabsChk.checked,
+    showPointer: showPointerChk.checked,
     domainRules: {
       protectSensitive: protectSensitiveChk.checked,
       allowlist: parseCsv(allowlistInput.value),

@@ -625,7 +625,43 @@ async function waitForCondition(action: BatchAction): Promise<StepExecResponse> 
   };
 }
 
-async function executeStep(action: BatchAction, snapshotId?: string): Promise<StepExecResponse> {
+function getTopViewportRect(el: Element): { x: number; y: number; width: number; height: number } {
+  const r = el.getBoundingClientRect();
+  let x = r.x;
+  let y = r.y;
+  let win: Window | null = el.ownerDocument?.defaultView || null;
+  while (win && win !== window) {
+    try {
+      const frameEl = win.frameElement;
+      if (!frameEl) break;
+      const fr = frameEl.getBoundingClientRect();
+      x += fr.x;
+      y += fr.y;
+      win = win.parent;
+    } catch {
+      break;
+    }
+  }
+  return { x, y, width: r.width, height: r.height };
+}
+
+const OP_VERBS: Record<string, string> = {
+  click: '点击',
+  fill: '输入',
+  select: '选择',
+  hover: '悬停',
+  check: '勾选',
+  uncheck: '取消勾选',
+  clear: '清空',
+  press: '按键',
+  scroll: '滚动',
+};
+
+async function executeStep(
+  action: BatchAction,
+  snapshotId?: string,
+  showPointer = true
+): Promise<StepExecResponse> {
   if (aborted) return { ok: false, error: 'Aborted by user pause' };
 
   if (action.op === 'sleep') {
@@ -686,6 +722,15 @@ async function executeStep(action: BatchAction, snapshotId?: string): Promise<St
   }
   const el = located.element as HTMLElement;
   el.scrollIntoView?.({ block: 'center', inline: 'center', behavior: 'instant' });
+
+  if (showPointer) {
+    const isClickLike = action.op === 'click' || action.op === 'check' || action.op === 'uncheck';
+    overlay.pointAt(getTopViewportRect(el), OP_VERBS[action.op] || action.op, {
+      ripple: isClickLike,
+    });
+    // Brief visual beat so the pointer & highlight are perceptible before action/navigation.
+    await new Promise((r) => setTimeout(r, isClickLike ? 110 : 50));
+  }
 
   if (action.op === 'click') {
     el.focus?.();
@@ -815,7 +860,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === 'nya:step') {
-    void executeStep(msg.action as BatchAction, msg.snapshotId as string | undefined).then(
+    void executeStep(
+      msg.action as BatchAction,
+      msg.snapshotId as string | undefined,
+      msg.showPointer !== false
+    ).then(
       (res) => sendResponse(res),
       (err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
     );
