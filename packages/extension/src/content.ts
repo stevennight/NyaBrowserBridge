@@ -80,12 +80,137 @@ function getOriginPath(): string {
 
 function isVisible(el: Element): boolean {
   const htmlEl = el as HTMLElement;
-  const style = window.getComputedStyle(el);
+  const view = el.ownerDocument?.defaultView || window;
+  const style = view.getComputedStyle(el);
   if (style.display === 'none' || style.visibility === 'hidden') return false;
   if (parseFloat(style.opacity || '1') === 0) return false;
   if (htmlEl.hidden || el.getAttribute('aria-hidden') === 'true') return false;
   const rect = el.getBoundingClientRect();
   return rect.width > 0 || rect.height > 0;
+}
+
+interface CollectedNode {
+  el: Element;
+  inShadow: boolean;
+  framePath?: string;
+}
+
+/**
+ * Recursively collect interactive elements across open/nested Shadow DOMs
+ * and accessible same-origin iframes.
+ */
+function collectInteractiveElements(
+  root: ParentNode,
+  opts: { includeAllFrames: boolean; inShadow?: boolean; framePath?: string; max?: number; out?: CollectedNode[] }
+): CollectedNode[] {
+  const out = opts.out ?? [];
+  const max = opts.max ?? 500;
+  const inShadow = opts.inShadow ?? false;
+  const framePath = opts.framePath;
+
+  const visit = (node: ParentNode, shadow: boolean, fPath?: string) => {
+    if (out.length >= max) return;
+    const children = node.children;
+    if (!children) return;
+    let frameIdx = 0;
+
+    for (let i = 0; i < children.length; i++) {
+      if (out.length >= max) return;
+      const el = children[i];
+      const tag = el.tagName;
+
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+        continue;
+      }
+
+      if (el.matches?.(INTERACTIVE_SELECTOR)) {
+        out.push({ el, inShadow: shadow, framePath: fPath });
+      }
+
+      if (el.shadowRoot) {
+        visit(el.shadowRoot, true, fPath);
+      }
+
+      if (opts.includeAllFrames && (tag === 'IFRAME' || tag === 'FRAME')) {
+        const idx = frameIdx++;
+        try {
+          const iframeEl = el as HTMLIFrameElement;
+          const doc = iframeEl.contentDocument;
+          if (doc && doc.documentElement) {
+            const nextPath = fPath ? `${fPath}.${idx}` : `f${idx}`;
+            visit(doc.documentElement, false, nextPath);
+          }
+        } catch {
+          // Cross-origin iframe: safely skip.
+        }
+      }
+
+      if (el.children.length > 0) {
+        visit(el, shadow, fPath);
+      }
+    }
+  };
+
+  visit(root, inShadow, framePath);
+  return out;
+}
+
+/**
+ * Query selector supporting ">>" Shadow DOM piercing (e.g. "my-dialog >> button.ok")
+ * and automatic open Shadow DOM traversal fallback.
+ */
+function querySelectorAllDeep(selector: string, root: ParentNode = document): Element[] {
+  const parts = selector
+    .split('>>')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (parts.length > 1) {
+    let currentRoots: ParentNode[] = [root];
+    for (const part of parts) {
+      const next: Element[] = [];
+      for (const r of currentRoots) {
+        next.push(...Array.from(r.querySelectorAll(part)));
+        if ('shadowRoot' in r && (r as Element).shadowRoot) {
+          next.push(...Array.from((r as Element).shadowRoot!.querySelectorAll(part)));
+        }
+      }
+      if (next.length === 0) return [];
+      currentRoots = next;
+    }
+    return currentRoots as Element[];
+  }
+
+  const direct = Array.from(root.querySelectorAll(selector));
+  if (direct.length > 0) return direct;
+
+  // Fallback: pierce open shadow roots and same-origin iframes.
+  const results: Element[] = [];
+  const walk = (node: ParentNode) => {
+    const children = node.children;
+    if (!children) return;
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i];
+      if (el.shadowRoot) {
+        results.push(...Array.from(el.shadowRoot.querySelectorAll(selector)));
+        walk(el.shadowRoot);
+      }
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+        try {
+          const doc = (el as HTMLIFrameElement).contentDocument;
+          if (doc) {
+            results.push(...Array.from(doc.querySelectorAll(selector)));
+            walk(doc.documentElement);
+          }
+        } catch {
+          // Cross-origin iframe.
+        }
+      }
+      if (el.children.length > 0) walk(el);
+    }
+  };
+  walk(root);
+  return results;
 }
 
 function cleanText(raw: string | null | undefined, maxLen = 80): string {
@@ -143,12 +268,18 @@ function formatElementLine(item: SnapshotElement): string {
   if (item.value !== undefined) parts.push(`val=${JSON.stringify(item.value)}`);
   if (item.disabled) parts.push('disabled');
   if (item.href) parts.push(`href=${JSON.stringify(item.href)}`);
+  if (item.inShadow) parts.push('(shadow)');
+  if (item.framePath) parts.push(`(frame:${item.framePath})`);
   return parts.join(' ');
 }
 
-function captureSnapshot(scopeSelector?: string, maxElements = 200): ContentSnapshotPayload {
+function captureSnapshot(
+  scopeSelector?: string,
+  maxElements = 200,
+  includeAllFrames = true
+): ContentSnapshotPayload {
   const root: ParentNode = scopeSelector
-    ? document.querySelector(scopeSelector) ?? document
+    ? querySelectorAllDeep(scopeSelector, document)[0] ?? document
     : document;
 
   refMap.clear();
@@ -156,11 +287,14 @@ function captureSnapshot(scopeSelector?: string, maxElements = 200): ContentSnap
   lastSnapshotId = `snap_${snapshotCounter}`;
   lastSnapshotOriginPath = getOriginPath();
 
-  const candidates = Array.from(root.querySelectorAll(INTERACTIVE_SELECTOR));
+  const candidates = collectInteractiveElements(root, {
+    includeAllFrames,
+    max: maxElements * 3,
+  });
   const elements: SnapshotElement[] = [];
   let truncated = false;
 
-  for (const el of candidates) {
+  for (const { el, inShadow, framePath } of candidates) {
     if (!isVisible(el)) continue;
     if (elements.length >= maxElements) {
       truncated = true;
@@ -181,6 +315,8 @@ function captureSnapshot(scopeSelector?: string, maxElements = 200): ContentSnap
       ref,
       tag: isContentEditable && tag !== 'input' && tag !== 'textarea' ? 'contenteditable' : tag,
       role,
+      inShadow: inShadow || undefined,
+      framePath,
     };
 
     const label = getAssociatedLabel(el);
@@ -300,16 +436,18 @@ function locateElement(
 
   if (loc.selector) {
     try {
-      matches = Array.from(document.querySelectorAll(loc.selector)).filter(isVisible);
+      const found = querySelectorAllDeep(loc.selector, document);
+      matches = found.filter(isVisible);
       if (matches.length === 0) {
-        matches = Array.from(document.querySelectorAll(loc.selector));
+        matches = found;
       }
     } catch (err) {
       return { error: `Invalid CSS selector "${loc.selector}": ${String(err)}` };
     }
   } else {
-    const pool = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR)).filter(isVisible);
-    matches = pool;
+    matches = collectInteractiveElements(document, { includeAllFrames: true, max: 1000 })
+      .map((n) => n.el)
+      .filter(isVisible);
   }
 
   if (loc.role) {
@@ -368,10 +506,11 @@ function locateElement(
  * Angular and Svelte controlled components update their internal state.
  */
 function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const view = el.ownerDocument?.defaultView || window;
   const proto =
-    el instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
+    el.tagName === 'TEXTAREA'
+      ? view.HTMLTextAreaElement.prototype
+      : view.HTMLInputElement.prototype;
   const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
   if (descriptor?.set) {
     descriptor.set.call(el, value);
@@ -381,7 +520,8 @@ function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: strin
 }
 
 function setNativeChecked(el: HTMLInputElement, checked: boolean): void {
-  const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+  const view = el.ownerDocument?.defaultView || window;
+  const descriptor = Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, 'checked');
   if (descriptor?.set) {
     descriptor.set.call(el, checked);
   } else {
@@ -397,7 +537,8 @@ function setNativeSelectValue(el: HTMLSelectElement, value: string): boolean {
   const chosen = byValue ?? byText ?? byTextCi;
   if (!chosen) return false;
 
-  const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+  const view = el.ownerDocument?.defaultView || window;
+  const descriptor = Object.getOwnPropertyDescriptor(view.HTMLSelectElement.prototype, 'value');
   if (descriptor?.set) {
     descriptor.set.call(el, chosen.value);
   } else {
@@ -563,30 +704,33 @@ async function executeStep(action: BatchAction, snapshotId?: string): Promise<St
 
   if (action.op === 'fill') {
     const val = action.value ?? '';
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
       el.focus();
-      setNativeValue(el, val);
+      setNativeValue(el as HTMLInputElement | HTMLTextAreaElement, val);
       dispatchFillEvents(el, val);
       return { ok: true, detail: `Filled ${val.length} chars` };
     }
-    if (el instanceof HTMLSelectElement) {
-      const ok = setNativeSelectValue(el, val);
+    if (tag === 'SELECT') {
+      const ok = setNativeSelectValue(el as HTMLSelectElement, val);
       return ok ? { ok: true } : { ok: false, error: `Option "${val}" not found in <select>.` };
     }
     if (el.isContentEditable) {
       el.focus();
-      const selection = window.getSelection();
-      const range = document.createRange();
+      const doc = el.ownerDocument || document;
+      const view = doc.defaultView || window;
+      const selection = view.getSelection();
+      const range = doc.createRange();
       range.selectNodeContents(el);
       selection?.removeAllRanges();
       selection?.addRange(range);
-      const inserted = document.execCommand?.('insertText', false, val);
+      const inserted = doc.execCommand?.('insertText', false, val);
       if (inserted) {
         return { ok: true, detail: `Filled contenteditable (${val.length} chars)` };
       }
       return { ok: true, needsCdpText: val };
     }
-    return { ok: false, error: `Element <${el.tagName.toLowerCase()}> is not editable.` };
+    return { ok: false, error: `Element <${tag.toLowerCase()}> is not editable.` };
   }
 
   if (action.op === 'select') {
@@ -641,7 +785,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === 'nya:snapshot') {
     try {
-      const snap = captureSnapshot(msg.scopeSelector, msg.maxElements);
+      const snap = captureSnapshot(msg.scopeSelector, msg.maxElements, msg.includeAllFrames ?? true);
       sendResponse({ ok: true, snapshot: snap });
     } catch (err) {
       sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });

@@ -390,7 +390,8 @@ function assertTabUrlAllowed(url: string | undefined): void {
 async function takeSnapshot(
   tabId: number,
   scopeSelector?: string,
-  maxElements?: number
+  maxElements?: number,
+  includeAllFrames = true
 ): Promise<SnapshotResult> {
   const tab = await resolveTab(tabId);
   assertTabUrlAllowed(tab.url);
@@ -401,6 +402,7 @@ async function takeSnapshot(
     type: 'nya:snapshot',
     scopeSelector,
     maxElements,
+    includeAllFrames,
   });
   if (!res?.ok) throw new Error(res?.error || 'Snapshot failed');
 
@@ -654,7 +656,8 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
       return takeSnapshot(
         tab.id!,
         params.scopeSelector as string | undefined,
-        params.maxElements as number | undefined
+        params.maxElements as number | undefined,
+        params.includeAllFrames !== false
       );
     }
     case 'batch':
