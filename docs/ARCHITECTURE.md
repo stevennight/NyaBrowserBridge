@@ -197,19 +197,19 @@ NyaBrowserBridge/
 ## 7. 分阶段里程碑（Roadmap）
 
 ### Phase 1 — MVP 高速核心闭环（立即可用）
-- [ ] 搭建 TypeScript monorepo（`shared` / `hub-mcp` / `extension` / `plugin`）与固定公钥 `manifest.json`。
-- [ ] 实现 **单例守护 Hub + 多进程 `stdio` MCP Shim**（解决多窗口/多 Subagent 并发）与一次性安全配对（`nya_pair`）。
-- [ ] 实现 MV3 WebSocket 20s 心跳保活 + `chrome.alarms` 断线重连。
-- [ ] 实现核心工具：`nya_profiles`、`nya_pair`、`nya_tabs`、`nya_snapshot`（含 `snapshotId`）、`nya_batch`（**含双模定位器 + React/Vue 原生 Setter 受控输入兼容**）。
-- [ ] 完成 `plugin/` 最小套件（含 `rules/AGENTS.md` 防内置浏览器误抢占）与 `scripts/install.mjs`，跑通双 Chrome Profile 跨账号闭环联调。
+- [x] 搭建 TypeScript monorepo（`shared` / `hub-mcp` / `extension` / `plugin`）与固定公钥 `manifest.json`。
+- [x] 实现 **单例守护 Hub + 多进程 `stdio` MCP Shim**（解决多窗口/多 Subagent 并发）与一次性安全配对（`nya_pair`）。
+- [x] 实现 MV3 WebSocket 20s 心跳保活 + `chrome.alarms` 断线重连。
+- [x] 实现核心工具：`nya_profiles`、`nya_pair`、`nya_tabs`、`nya_snapshot`（含 `snapshotId`）、`nya_batch`（**含双模定位器 + React/Vue 原生 Setter 受控输入兼容**）。
+- [x] 完成 `plugin/` 最小套件（含 `rules/AGENTS.md` 防内置浏览器误抢占）与 `scripts/install.mjs`，跑通双 Chrome Profile 跨账号闭环联调。
 
 ### Phase 2 — 极简体验打磨（对标 ChatGPT 插件手感）
-- [ ] 打磨极简扩展 Popup UI（连接状态灯、一键改别名、配对码展示、当前受控 Tab、高敏域名开关）。
-- [ ] 页面顶部 Closed Shadow DOM 极细悬浮状态条 + 一键暂停/人工接管（`nya_takeover`）。
-- [ ] 加入 `nya-browser-runner`（`model: flash`）专属高速 Subagent 与 `SKILL.md` 最佳实践调优。
-- [ ] 补齐 `nya_eval`（`MAIN` world）、`nya_screenshot`、`nya_diagnostics`（Console/Network 异常摘要）、`nya_upload`（按需 CDP 文件上传）。
+- [x] 打磨极简扩展 Popup UI（连接状态灯、一键改别名、配对码展示、当前受控 Tab、高敏域名开关）。
+- [x] 页面顶部 Closed Shadow DOM 极细悬浮状态条 + 一键暂停/人工接管（`nya_takeover`）。
+- [x] 加入 `nya-browser-runner`（`model: flash`）专属高速 Subagent 与 `SKILL.md` 最佳实践调优。
+- [x] 补齐 `nya_eval`（`MAIN` world）、`nya_screenshot`、`nya_diagnostics`（Console/Network 异常摘要）、`nya_upload`（按需 CDP 文件上传）。
 
 ### Phase 3 — 复杂场景加固与分发
-- [ ] 增强复杂 DOM 边界支持（开放/嵌套 Shadow DOM 穿透、同源 iframe 索引、`contenteditable` 富文本编辑器自动降级 CDP 输入）。
-- [ ] 完善 Hub 与协议层自动化测试套件及打包发布脚本（`package-ext.mjs`）。
-- [ ] 编写 2 分钟图文快速上手指南与常见问题排查手册。
+- [x] 增强复杂 DOM 边界支持（开放/嵌套 Shadow DOM 穿透、同源 iframe 索引、`contenteditable` 富文本编辑器自动降级 CDP 输入）。
+- [x] 完善 Hub 与协议层自动化测试套件及打包发布脚本（`package-ext.mjs`）。
+- [x] 编写 2 分钟图文快速上手指南与常见问题排查手册。

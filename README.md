@@ -21,6 +21,7 @@
 
 ## 文档导航
 
+- **[2 分钟快速上手指南 (docs/QUICKSTART.md)](./docs/QUICKSTART.md)**：安装、加载扩展、首次配对与常见问题排查。
 - **[项目目标与产品需求 (docs/GOALS.md)](./docs/GOALS.md)**：详细记录核心目标、易用性原则、目标场景、非目标边界与验收标准。
 - **[技术架构与开发路线 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md)**：结合 Antigravity 特性的系统架构、提速机制、多账号路由设计、安全边界与分阶段里程碑。
 
@@ -36,7 +37,32 @@
 
 ---
 
+## 快速开始
+
+```bash
+npm install
+npm run install:plugin
+```
+
+随后在 Chrome / Edge / Brave 中打开 `chrome://extensions`（开启开发者模式），点击 **加载已解压的扩展程序**，选择 `~/.gemini/config/plugins/nya-browser-bridge/extension`，最后在 Antigravity 中完成一次 6 位码配对即可。详细步骤见 [docs/QUICKSTART.md](./docs/QUICKSTART.md)。
+
+### 常用开发命令
+
+```bash
+npm run build         # 构建全部 workspace（shared / hub-mcp / extension）
+npm run typecheck     # TypeScript 严格类型检查
+npm test              # 运行 shared 与 hub-mcp 自动化测试
+npm run install:plugin# 构建并安装到 ~/.gemini/config/plugins/nya-browser-bridge
+npm run package:ext   # 打包 release/nya-browser-bridge-ext-v*.zip
+```
+
+---
+
 ## 当前状态
 
-- **阶段**：立项与方案设计（Phase 0）
-- **下一步**：确认 MVP 范围后，启动 Phase 1（本地 Hub + 最小 MV3 扩展 + Antigravity Plugin 骨架搭建）。
+- **阶段**：Phase 1 ~ Phase 3 全部实现完成（`v0.1.0`）
+- **核心能力**：
+  - 单例守护 Hub（`127.0.0.1:43919`，文件锁防竞态，CSWSH/Origin 三层鉴权，`0600` 密钥存储）+ 多进程 `stdio` MCP Shim；
+  - 全部 10 个 MCP 工具：`nya_profiles`、`nya_pair`、`nya_tabs`、`nya_snapshot`、`nya_batch`、`nya_screenshot`、`nya_eval`、`nya_diagnostics`、`nya_upload`、`nya_takeover`；
+  - Chrome MV3 扩展（固定公钥 ID、20s WS 心跳保活 + `chrome.alarms` 兜底重连、React/Vue 原生 Setter 表单兼容、Closed Shadow DOM 悬浮状态条、按需 CDP 升级、Shadow DOM 穿透与同源 iframe 索引）；
+  - Antigravity Plugin 完整套件（`plugin.json`、`mcp_config.json`、`rules/AGENTS.md`、`agents/nya-browser-runner.md`、`skills/nya-browser/SKILL.md`）。
