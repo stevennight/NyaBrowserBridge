@@ -307,6 +307,24 @@ describe('NyaHubServer', () => {
 
     ext.onRpc((method, params) => {
       if (method === 'diagnostics') {
+        if (params.requestId === 'req-400') {
+          return {
+            tabId: 50,
+            url: 'https://app.test',
+            cdpAttached: true,
+            requestDetail: {
+              requestId: 'req-400',
+              url: 'https://app.test/api/orders',
+              method: 'POST',
+              status: 400,
+              requestHeaders: { 'content-type': 'application/json' },
+              responseHeaders: { 'content-type': 'application/json' },
+              requestBody: '{"qty":-1}',
+              responseBody: '{"error":"invalid_qty"}',
+              timestamp: Date.now(),
+            },
+          };
+        }
         return { tabId: 50, url: 'https://app.test', cdpAttached: true };
       }
       if (method === 'takeover.start') {
@@ -380,6 +398,22 @@ describe('NyaHubServer', () => {
     const diag = diagResp.result as { console: Array<{ message: string }> };
     assert.equal(diag.console.length, 1);
     assert.equal(diag.console[0].message, 'Boom');
+
+    // Call nya_diagnostics on-demand for a specific requestId
+    shimWs.send(
+      JSON.stringify({
+        type: 'shim:rpc_request',
+        id: 'req-1b',
+        method: 'nya_diagnostics',
+        params: { profile: 'main', tabId: 50, requestId: 'req-400' },
+      })
+    );
+    const detailResp = await nextShimMsg();
+    assert.equal(detailResp.type, 'hub:rpc_response');
+    assert.equal(detailResp.ok, true);
+    const detail = detailResp.result as { requestDetail?: { responseBody?: string; status?: number } };
+    assert.equal(detail.requestDetail?.status, 400);
+    assert.equal(detail.requestDetail?.responseBody, '{"error":"invalid_qty"}');
 
     // Call nya_takeover via shim
     shimWs.send(

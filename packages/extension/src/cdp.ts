@@ -7,10 +7,57 @@ export type DiagnosticCallback = (
 ) => void;
 
 const DEBUGGER_VERSION = '1.3';
+const MAX_TRACKED_REQUESTS_PER_TAB = 200;
+const MAX_CACHED_BODY_CHARS = 16_384;
+
+interface TrackedRequest {
+  requestId: string;
+  url: string;
+  method: string;
+  resourceType?: string;
+  mimeType?: string;
+  status: number;
+  statusText?: string;
+  errorText?: string;
+  timestamp: number;
+  startTimeMs: number;
+  durationMs?: number;
+  requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  hasRequestBody?: boolean;
+  hasResponseBody?: boolean;
+  requestBody?: string;
+  responseBody?: string;
+  isError: boolean;
+}
+
+function isTextLikeMime(mime?: string): boolean {
+  if (!mime) return true;
+  const m = mime.toLowerCase();
+  return (
+    m.startsWith('text/') ||
+    m.includes('json') ||
+    m.includes('xml') ||
+    m.includes('javascript') ||
+    m.includes('ecmascript') ||
+    m.includes('x-www-form-urlencoded') ||
+    m.includes('graphql')
+  );
+}
+
+function truncateHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const s = String(v ?? '');
+    out[k] = s.length > 500 ? s.slice(0, 499) + '…' : s;
+  }
+  return out;
+}
 
 export class CdpManager {
   private readonly attachedTabs = new Set<number>();
-  private readonly pendingRequests = new Map<string, { url: string; method: string; resourceType?: string }>();
+  private readonly tabRequests = new Map<number, Map<string, TrackedRequest>>();
   private readonly onDiagnostic: DiagnosticCallback;
 
   constructor(onDiagnostic: DiagnosticCallback) {
@@ -30,6 +77,7 @@ export class CdpManager {
 
     chrome.tabs.onRemoved.addListener((tabId) => {
       this.attachedTabs.delete(tabId);
+      this.tabRequests.delete(tabId);
     });
   }
 
@@ -159,6 +207,161 @@ export class CdpManager {
     };
   }
 
+  private getTabRequestMap(tabId: number): Map<string, TrackedRequest> {
+    let map = this.tabRequests.get(tabId);
+    if (!map) {
+      map = new Map();
+      this.tabRequests.set(tabId, map);
+    }
+    return map;
+  }
+
+  private async fetchResponseBody(tabId: number, req: TrackedRequest): Promise<void> {
+    if (!this.attachedTabs.has(tabId)) return;
+    try {
+      const res = await this.send<{ body?: string; base64Encoded?: boolean }>(
+        tabId,
+        'Network.getResponseBody',
+        { requestId: req.requestId }
+      );
+      if (typeof res.body !== 'string') return;
+      if (res.base64Encoded) {
+        if (isTextLikeMime(req.mimeType)) {
+          try {
+            const decoded = atob(res.body);
+            req.responseBody = decoded.slice(0, MAX_CACHED_BODY_CHARS);
+          } catch {
+            req.responseBody = `[base64 ${res.body.length} chars]`;
+          }
+        } else {
+          req.responseBody = `[binary ${req.mimeType || 'octet-stream'}, base64 ${res.body.length} chars]`;
+        }
+      } else {
+        req.responseBody = res.body.slice(0, MAX_CACHED_BODY_CHARS);
+      }
+      req.hasResponseBody = true;
+    } catch {
+      // Body may have been evicted by Chromium or unavailable (e.g. preflight/redirect/network failure).
+    }
+  }
+
+  clearRequests(tabId: number): void {
+    this.tabRequests.delete(tabId);
+  }
+
+  private toSummary(
+    req: TrackedRequest,
+    includeBodies: boolean,
+    maxBodyChars: number
+  ): NetworkErrorEntry {
+    const entry: NetworkErrorEntry = {
+      requestId: req.requestId,
+      url: req.url,
+      method: req.method,
+      status: req.status,
+      statusText: req.statusText,
+      errorText: req.errorText,
+      resourceType: req.resourceType,
+      mimeType: req.mimeType,
+      durationMs: req.durationMs,
+      timestamp: req.timestamp,
+      hasRequestBody: req.hasRequestBody || undefined,
+      hasResponseBody: req.hasResponseBody || undefined,
+    };
+    if (includeBodies) {
+      if (req.requestBody !== undefined) {
+        entry.requestBody = req.requestBody.slice(0, maxBodyChars);
+      }
+      if (req.responseBody !== undefined) {
+        entry.responseBody = req.responseBody.slice(0, maxBodyChars);
+        if (req.responseBody.length > maxBodyChars) entry.responseBodyTruncated = true;
+      }
+    }
+    return entry;
+  }
+
+  async getRequestDetail(
+    tabId: number,
+    requestId: string,
+    maxBodyChars = 8_000
+  ): Promise<NetworkErrorEntry> {
+    const capped = Math.min(Math.max(256, maxBodyChars), 32_000);
+    const req = this.tabRequests.get(tabId)?.get(requestId);
+    if (!req) {
+      throw new Error(
+        `Request "${requestId}" not found for tab ${tabId}. Call nya_diagnostics with attachCdp: true first and ensure it has not been cleared.`
+      );
+    }
+
+    if (req.requestBody === undefined && req.hasRequestBody && this.attachedTabs.has(tabId)) {
+      try {
+        const res = await this.send<{ postData?: string }>(tabId, 'Network.getRequestPostData', {
+          requestId,
+        });
+        if (typeof res.postData === 'string') {
+          req.requestBody = res.postData.slice(0, MAX_CACHED_BODY_CHARS);
+        }
+      } catch {
+        // ignore if unavailable
+      }
+    }
+
+    if (req.responseBody === undefined && req.status > 0 && this.attachedTabs.has(tabId)) {
+      await this.fetchResponseBody(tabId, req);
+    }
+
+    const detail = this.toSummary(req, true, capped);
+    detail.requestHeaders = req.requestHeaders;
+    detail.responseHeaders = req.responseHeaders;
+    return detail;
+  }
+
+  listRequests(
+    tabId: number,
+    opts: {
+      includeAll?: boolean;
+      urlFilter?: string;
+      resourceTypes?: string[];
+      includeBodies?: boolean;
+      maxBodyChars?: number;
+      limit?: number;
+    } = {}
+  ): { networkErrors: NetworkErrorEntry[]; networkRequests?: NetworkErrorEntry[] } {
+    const map = this.tabRequests.get(tabId);
+    const maxBody = Math.min(Math.max(256, opts.maxBodyChars ?? 4_000), 32_000);
+    const limit = Math.min(Math.max(1, opts.limit ?? 50), 200);
+    const urlNeedle = opts.urlFilter?.trim().toLowerCase() || '';
+    const typeSet =
+      opts.resourceTypes && opts.resourceTypes.length > 0
+        ? new Set(opts.resourceTypes.map((t) => t.toLowerCase()))
+        : undefined;
+
+    if (!map) {
+      return opts.includeAll ? { networkErrors: [], networkRequests: [] } : { networkErrors: [] };
+    }
+
+    const matches = (r: TrackedRequest) => {
+      if (urlNeedle && !r.url.toLowerCase().includes(urlNeedle)) return false;
+      if (typeSet && (!r.resourceType || !typeSet.has(r.resourceType.toLowerCase()))) return false;
+      return true;
+    };
+
+    const all = Array.from(map.values()).filter(matches);
+    const errors = all
+      .filter((r) => r.isError)
+      .slice(-limit)
+      .map((r) => this.toSummary(r, Boolean(opts.includeBodies), maxBody));
+
+    if (!opts.includeAll) {
+      return { networkErrors: errors };
+    }
+
+    const requests = all
+      .slice(-limit)
+      .map((r) => this.toSummary(r, Boolean(opts.includeBodies), maxBody));
+    return { networkErrors: errors, networkRequests: requests };
+  }
+
   private handleEvent(tabId: number, method: string, params: Record<string, unknown>): void {
     const now = Date.now();
 
@@ -229,16 +432,29 @@ export class CdpManager {
 
     if (method === 'Network.requestWillBeSent') {
       const reqId = String(params.requestId || '');
-      const req = params.request as { url?: string; method?: string } | undefined;
+      const req = params.request as
+        | { url?: string; method?: string; headers?: unknown; postData?: string; hasPostData?: boolean }
+        | undefined;
       if (reqId && req?.url) {
-        this.pendingRequests.set(reqId, {
+        const map = this.getTabRequestMap(tabId);
+        const tracked: TrackedRequest = {
+          requestId: reqId,
           url: req.url,
           method: req.method || 'GET',
           resourceType: params.type ? String(params.type) : undefined,
-        });
-        if (this.pendingRequests.size > 500) {
-          const first = this.pendingRequests.keys().next().value;
-          if (first) this.pendingRequests.delete(first);
+          status: 0,
+          timestamp: now,
+          startTimeMs: now,
+          requestHeaders: truncateHeaders(req.headers),
+          hasRequestBody: Boolean(req.hasPostData || req.postData),
+          requestBody:
+            typeof req.postData === 'string' ? req.postData.slice(0, MAX_CACHED_BODY_CHARS) : undefined,
+          isError: false,
+        };
+        map.set(reqId, tracked);
+        if (map.size > MAX_TRACKED_REQUESTS_PER_TAB) {
+          const first = map.keys().next().value;
+          if (first) map.delete(first);
         }
       }
       return;
@@ -246,36 +462,86 @@ export class CdpManager {
 
     if (method === 'Network.responseReceived') {
       const reqId = String(params.requestId || '');
-      const resp = params.response as { url?: string; status?: number; statusText?: string } | undefined;
-      const meta = this.pendingRequests.get(reqId);
-      if (resp && typeof resp.status === 'number' && resp.status >= 400) {
-        this.onDiagnostic(tabId, undefined, {
-          url: resp.url || meta?.url || '',
-          method: meta?.method || 'GET',
-          status: resp.status,
-          statusText: resp.statusText,
-          resourceType: meta?.resourceType,
-          timestamp: now,
-        });
+      const resp = params.response as
+        | { url?: string; status?: number; statusText?: string; mimeType?: string; headers?: unknown }
+        | undefined;
+      const map = this.getTabRequestMap(tabId);
+      let tracked = map.get(reqId);
+      if (resp && typeof resp.status === 'number') {
+        if (!tracked) {
+          tracked = {
+            requestId: reqId,
+            url: resp.url || '',
+            method: 'GET',
+            resourceType: params.type ? String(params.type) : undefined,
+            status: resp.status,
+            timestamp: now,
+            startTimeMs: now,
+            isError: false,
+          };
+          map.set(reqId, tracked);
+        }
+        tracked.status = resp.status;
+        tracked.statusText = resp.statusText;
+        tracked.mimeType = resp.mimeType;
+        tracked.responseHeaders = truncateHeaders(resp.headers);
+        tracked.durationMs = Math.max(0, now - tracked.startTimeMs);
+        tracked.hasResponseBody = isTextLikeMime(resp.mimeType);
+
+        if (resp.status >= 400) {
+          tracked.isError = true;
+          this.onDiagnostic(tabId, undefined, {
+            requestId: reqId,
+            url: tracked.url || resp.url || '',
+            method: tracked.method,
+            status: resp.status,
+            statusText: resp.statusText,
+            resourceType: tracked.resourceType,
+            mimeType: tracked.mimeType,
+            durationMs: tracked.durationMs,
+            hasRequestBody: tracked.hasRequestBody || undefined,
+            hasResponseBody: tracked.hasResponseBody || undefined,
+            timestamp: now,
+          });
+        }
       }
-      this.pendingRequests.delete(reqId);
+      return;
+    }
+
+    if (method === 'Network.loadingFinished') {
+      const reqId = String(params.requestId || '');
+      const tracked = this.tabRequests.get(tabId)?.get(reqId);
+      if (tracked) {
+        tracked.durationMs = Math.max(0, now - tracked.startTimeMs);
+        // Eagerly cache text/JSON error response bodies before Chromium evicts them;
+        // still returned only on-demand (via requestId or includeBodies: true).
+        if (tracked.isError && tracked.status >= 400 && isTextLikeMime(tracked.mimeType)) {
+          void this.fetchResponseBody(tabId, tracked);
+        }
+      }
       return;
     }
 
     if (method === 'Network.loadingFailed') {
       const reqId = String(params.requestId || '');
-      const meta = this.pendingRequests.get(reqId);
-      if (meta && !params.canceled) {
+      const tracked = this.tabRequests.get(tabId)?.get(reqId);
+      if (tracked && !params.canceled) {
+        tracked.status = 0;
+        tracked.isError = true;
+        tracked.errorText = String(params.errorText || 'Network loading failed');
+        tracked.durationMs = Math.max(0, now - tracked.startTimeMs);
         this.onDiagnostic(tabId, undefined, {
-          url: meta.url,
-          method: meta.method,
+          requestId: reqId,
+          url: tracked.url,
+          method: tracked.method,
           status: 0,
-          errorText: String(params.errorText || 'Network loading failed'),
-          resourceType: meta.resourceType,
+          errorText: tracked.errorText,
+          resourceType: tracked.resourceType,
+          durationMs: tracked.durationMs,
+          hasRequestBody: tracked.hasRequestBody || undefined,
           timestamp: now,
         });
       }
-      this.pendingRequests.delete(reqId);
     }
   }
 }

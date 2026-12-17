@@ -157,20 +157,34 @@ export interface ConsoleEntry {
 }
 
 export interface NetworkErrorEntry {
+  requestId?: string;
   url: string;
   method: string;
   status: number;
   statusText?: string;
   errorText?: string;
   resourceType?: string;
+  mimeType?: string;
+  durationMs?: number;
   timestamp: number;
+  hasRequestBody?: boolean;
+  hasResponseBody?: boolean;
+  requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  requestBody?: string;
+  responseBody?: string;
+  responseBodyTruncated?: boolean;
 }
+
+export type NetworkRequestEntry = NetworkErrorEntry;
 
 export interface DiagnosticsResult {
   tabId: number;
   url: string;
   console: ConsoleEntry[];
   networkErrors: NetworkErrorEntry[];
+  networkRequests?: NetworkRequestEntry[];
+  requestDetail?: NetworkRequestEntry;
   cdpAttached: boolean;
 }
 

@@ -939,10 +939,44 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
       if (params.attachCdp) {
         await cdp.attach(tabId, true);
       }
+      const maxBodyChars =
+        typeof params.maxBodyChars === 'number' ? params.maxBodyChars : undefined;
+
+      if (typeof params.requestId === 'string' && params.requestId.trim()) {
+        const requestDetail = await cdp.getRequestDetail(
+          tabId,
+          params.requestId.trim(),
+          maxBodyChars ?? 8_000
+        );
+        return {
+          tabId,
+          url: tab.url || '',
+          cdpAttached: cdp.isAttached(tabId),
+          requestDetail,
+        };
+      }
+
+      const listed = cdp.listRequests(tabId, {
+        includeAll: Boolean(params.includeAllRequests),
+        urlFilter: typeof params.urlFilter === 'string' ? params.urlFilter : undefined,
+        resourceTypes: Array.isArray(params.resourceTypes)
+          ? (params.resourceTypes as string[])
+          : undefined,
+        includeBodies: Boolean(params.includeBodies),
+        maxBodyChars,
+        limit: typeof params.limit === 'number' ? params.limit : undefined,
+      });
+
+      if (params.clear) {
+        cdp.clearRequests(tabId);
+      }
+
       return {
         tabId,
         url: tab.url || '',
         cdpAttached: cdp.isAttached(tabId),
+        networkErrors: listed.networkErrors,
+        networkRequests: listed.networkRequests,
       };
     }
     case 'upload': {

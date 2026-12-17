@@ -290,6 +290,20 @@ export interface NyaDiagnosticsParams {
   attachCdp?: boolean;
   clear?: boolean;
   levels?: Array<'log' | 'info' | 'warn' | 'error' | 'debug'>;
+  /** Also return successful (2xx/3xx) requests, not just errors (default false) */
+  includeAllRequests?: boolean;
+  /** Case-insensitive substring filter on request URL */
+  urlFilter?: string;
+  /** Filter requests by CDP resourceType (e.g. ["XHR", "Fetch"]) */
+  resourceTypes?: string[];
+  /** Fetch full headers + request/response body for a single requestId (on-demand) */
+  requestId?: string;
+  /** Include cached request/response bodies inline in the list (default false) */
+  includeBodies?: boolean;
+  /** Max characters returned for request/response bodies (default 8000, max 32000) */
+  maxBodyChars?: number;
+  /** Max console/network items returned (default 50, most recent) */
+  limit?: number;
 }
 
 export interface NyaUploadParams {

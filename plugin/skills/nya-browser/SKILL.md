@@ -52,7 +52,7 @@ Instead of calling one tool per click/fill, bundle the entire interaction into o
 
 - **`nya_eval`**: Run a JS expression in the page `MAIN` world (bypasses strict CSP `eval` restrictions). Pass `useCdp: true` if needed.
 - **`nya_screenshot`**: Capture a viewport, element (`selector`/`ref`), or `fullPage` screenshot only when visual verification is required.
-- **`nya_diagnostics`**: Read console messages and failed network requests (4xx/5xx/CORS). Pass `attachCdp: true` on the first call to enable full CDP network/console capture.
+- **`nya_diagnostics`**: Read console messages and failed network requests (4xx/5xx/CORS). Pass `attachCdp: true` on the first call to enable full CDP capture. Failed 4xx/5xx text/JSON response bodies are automatically cached; inspect headers + request/response body on-demand with `nya_diagnostics({ requestId })` (or pass `includeAllRequests: true` / `urlFilter` / `resourceTypes: ["XHR", "Fetch"]` to inspect successful API calls too).
 - **`nya_upload`**: Attach local files to an `<input type="file">` via on-demand CDP.
 - **`nya_takeover`**: Pause and display a top banner asking the user to manually finish login, 2FA, CAPTCHA, or payment. Wait for resume, then continue seamlessly.
 - **Release on finish**: While a tab is controlled, the glowing border, status pill, and parked cursor stay visible across turns. Always call `nya_tabs({ action: "detach", profile, tabId })` when done (unless closing the tab) to release control and dismiss the overlay.

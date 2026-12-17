@@ -430,13 +430,20 @@ async function main(): Promise<void> {
 
   server.tool(
     'nya_diagnostics',
-    'Read recent console messages and failed network requests (4xx/5xx/CORS) for a tab. Pass attachCdp: true to start capturing full network/console events via CDP.',
+    'Read recent console messages and network requests (4xx/5xx/CORS by default, or all with includeAllRequests: true). Pass attachCdp: true on the first call to enable capture. To inspect full request/response headers and body on-demand without bloating context, pass the requestId returned in a previous summary.',
     {
       profile: z.string().optional(),
       tabId: z.number().int().optional(),
-      attachCdp: z.boolean().optional(),
-      clear: z.boolean().optional(),
+      attachCdp: z.boolean().optional().describe('Attach CDP debugger to begin capturing network/console events'),
+      clear: z.boolean().optional().describe('Clear buffered console and network logs after reading'),
       levels: z.array(z.enum(['log', 'info', 'warn', 'error', 'debug'])).optional(),
+      includeAllRequests: z.boolean().optional().describe('Also include 2xx/3xx successful requests (default false)'),
+      urlFilter: z.string().optional().describe('Case-insensitive substring filter on request URL'),
+      resourceTypes: z.array(z.string()).optional().describe('Filter by CDP resourceType, e.g. ["XHR", "Fetch"]'),
+      requestId: z.string().optional().describe('Fetch full headers + request/response body for a single requestId (on-demand)'),
+      includeBodies: z.boolean().optional().describe('Include cached request/response bodies inline in the list (default false)'),
+      maxBodyChars: z.number().int().min(256).max(32000).optional().describe('Max characters per body (default 8000 for requestId, 4000 for list)'),
+      limit: z.number().int().min(1).max(200).optional().describe('Max console/network items returned (default 50)'),
     },
     async (params) => {
       try {

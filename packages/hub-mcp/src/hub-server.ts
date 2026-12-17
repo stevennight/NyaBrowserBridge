@@ -1114,22 +1114,64 @@ export class NyaHubServer {
 
   private async toolDiagnostics(params: NyaDiagnosticsParams): Promise<DiagnosticsResult> {
     const session = this.resolveSession(params.profile, params.tabId);
-    const extInfo = await this.callExt<{ tabId: number; url: string; cdpAttached: boolean }>(
-      session,
-      'diagnostics',
-      {
-        tabId: params.tabId,
-        attachCdp: params.attachCdp ?? false,
-      }
-    );
+    const extInfo = await this.callExt<{
+      tabId: number;
+      url: string;
+      cdpAttached: boolean;
+      networkErrors?: NetworkErrorEntry[];
+      networkRequests?: NetworkErrorEntry[];
+      requestDetail?: NetworkErrorEntry;
+    }>(session, 'diagnostics', {
+      tabId: params.tabId,
+      attachCdp: params.attachCdp ?? false,
+      clear: params.clear ?? false,
+      includeAllRequests: params.includeAllRequests ?? false,
+      urlFilter: params.urlFilter,
+      resourceTypes: params.resourceTypes,
+      requestId: params.requestId,
+      includeBodies: params.includeBodies ?? false,
+      maxBodyChars: params.maxBodyChars,
+      limit: params.limit,
+    });
+
+    if (extInfo.requestDetail) {
+      return {
+        tabId: extInfo.tabId,
+        url: extInfo.url,
+        console: [],
+        networkErrors: [],
+        requestDetail: extInfo.requestDetail,
+        cdpAttached: extInfo.cdpAttached,
+      };
+    }
+
     const key = `${session.profileId}:${extInfo.tabId}`;
     const bucket = this.diagnostics.get(key) ?? { console: [], networkErrors: [] };
+    const limit = Math.min(Math.max(1, params.limit ?? 50), 200);
 
-    const consoleFiltered =
+    const consoleFiltered = (
       params.levels && params.levels.length > 0
         ? bucket.console.filter((c) => params.levels!.includes(c.level))
-        : [...bucket.console];
-    const networkErrors = [...bucket.networkErrors];
+        : [...bucket.console]
+    ).slice(-limit);
+
+    let networkErrors: NetworkErrorEntry[];
+    if (Array.isArray(extInfo.networkErrors)) {
+      networkErrors = extInfo.networkErrors;
+    } else {
+      const needle = params.urlFilter?.trim().toLowerCase() || '';
+      const typeSet =
+        params.resourceTypes && params.resourceTypes.length > 0
+          ? new Set(params.resourceTypes.map((t) => t.toLowerCase()))
+          : undefined;
+      networkErrors = bucket.networkErrors
+        .filter((e) => {
+          if (needle && !e.url.toLowerCase().includes(needle)) return false;
+          if (typeSet && (!e.resourceType || !typeSet.has(e.resourceType.toLowerCase()))) return false;
+          return true;
+        })
+        .slice(-limit);
+    }
 
     if (params.clear) {
       this.diagnostics.set(key, { console: [], networkErrors: [] });
@@ -1140,6 +1182,7 @@ export class NyaHubServer {
       url: extInfo.url,
       console: consoleFiltered,
       networkErrors,
+      networkRequests: extInfo.networkRequests,
       cdpAttached: extInfo.cdpAttached,
     };
   }
