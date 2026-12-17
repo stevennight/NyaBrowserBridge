@@ -711,16 +711,20 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
         if (tab.windowId !== undefined) {
           await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
         }
-        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-          format,
-          quality: format === 'jpeg' ? quality : undefined,
-        });
-        const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
-        return {
-          tabId,
-          mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
-          base64,
-        } satisfies ScreenshotResult;
+        try {
+          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+            format,
+            quality: format === 'jpeg' ? quality : undefined,
+          });
+          const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
+          return {
+            tabId,
+            mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+            base64,
+          } satisfies ScreenshotResult;
+        } catch {
+          // Fallback to on-demand CDP screenshot if captureVisibleTab is denied or unavailable.
+        }
       }
 
       let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
