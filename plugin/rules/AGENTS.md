@@ -19,3 +19,7 @@ When this plugin is enabled, follow these routing and safety rules strictly:
 4. **Mandatory human takeover for sensitive flows**:
    - Never attempt to bypass login passwords, SMS/2FA verification, CAPTCHAs, anti-bot challenges, or real payment/banking pages.
    - Immediately call `nya_takeover` with a clear `reason` and optional `instructions` so the user can complete the step manually and click Resume.
+
+5. **Release tabs when finished**:
+   - Controlled tabs keep a persistent glowing status bar & parked cursor between steps so the user knows you are still working.
+   - When you finish a browser task and no longer need a tab controlled (and did not close it), call `nya_tabs({ action: "detach", profile, tabId })` to cleanly release it and hide the overlay.

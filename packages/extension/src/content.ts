@@ -30,6 +30,9 @@ const overlay = new StatusOverlay({
   onPauseClick: () => {
     void chrome.runtime.sendMessage({ type: 'content:toggle_pause' });
   },
+  onDetachClick: () => {
+    void chrome.runtime.sendMessage({ type: 'content:detach_tab' });
+  },
   onTakeoverResolve: (takeoverId, resumed) => {
     overlay.render({ mode: 'hidden' });
     void chrome.runtime.sendMessage({ type: 'content:takeover_resolved', takeoverId, resumed });

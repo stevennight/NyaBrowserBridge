@@ -55,6 +55,9 @@ let lastError: string | undefined;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 const controlledTabs = new Set<number>();
+const tabIdleTimers = new Map<number, ReturnType<typeof setTimeout>>();
+/** Auto-release a controlled tab only after prolonged inactivity (safety net if agent forgets detach). */
+const TAB_AUTO_RELEASE_MS = 120_000;
 
 const cdp = new CdpManager((tabId, consoleEntry, networkError) => {
   if (connState !== 'connected') return;
@@ -68,6 +71,47 @@ const cdp = new CdpManager((tabId, consoleEntry, networkError) => {
 
 async function sendOverlay(tabId: number, state: OverlayState): Promise<void> {
   await chrome.tabs.sendMessage(tabId, { type: 'nya:overlay', state }).catch(() => {});
+}
+
+function touchTabActivity(tabId: number): void {
+  const prev = tabIdleTimers.get(tabId);
+  if (prev) clearTimeout(prev);
+  if (!controlledTabs.has(tabId)) return;
+  const timer = setTimeout(() => {
+    tabIdleTimers.delete(tabId);
+    if (controlledTabs.has(tabId) && !paused) {
+      void releaseTab(tabId);
+    }
+  }, TAB_AUTO_RELEASE_MS);
+  tabIdleTimers.set(tabId, timer);
+}
+
+async function setTabIdleOverlay(tabId: number): Promise<void> {
+  if (!controlledTabs.has(tabId)) return;
+  touchTabActivity(tabId);
+  await sendOverlay(tabId, {
+    mode: 'active',
+    alias: config.alias,
+    label: paused ? '已暂停 · 等待恢复' : 'AI 控制中 · 等待下一步…',
+    paused,
+    idle: true,
+    showBorder: config.showPointer,
+  });
+}
+
+async function releaseTab(tabId: number): Promise<void> {
+  const prev = tabIdleTimers.get(tabId);
+  if (prev) {
+    clearTimeout(prev);
+    tabIdleTimers.delete(tabId);
+  }
+  const existed = controlledTabs.delete(tabId);
+  await cdp.detach(tabId);
+  await sendOverlay(tabId, { mode: 'hidden' });
+  if (existed) {
+    pushStateToHub();
+    broadcastState();
+  }
 }
 
 function detectBrowser(): BrowserKind {
@@ -356,6 +400,7 @@ async function resolveTab(tabId?: number): Promise<chrome.tabs.Tab> {
 async function markTabControlled(tab: chrome.tabs.Tab): Promise<void> {
   if (tab.id === undefined) return;
   controlledTabs.add(tab.id);
+  touchTabActivity(tab.id);
   if (config.groupTabs && tab.windowId !== undefined && tab.groupId === -1) {
     try {
       const groups = await chrome.tabGroups.query({ windowId: tab.windowId, title: 'NyaBridge' });
@@ -463,7 +508,7 @@ async function takeSnapshot(
     maxElements,
     includeAllFrames,
   });
-  await sendOverlay(tab.id!, { mode: 'hidden' });
+  await setTabIdleOverlay(tab.id!);
   if (!res?.ok) throw new Error(res?.error || 'Snapshot failed');
 
   const s = res.snapshot;
@@ -642,7 +687,7 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
         durationMs: Date.now() - t0,
         error: stepRes?.error || 'Step failed',
       });
-      await sendOverlay(tabId, { mode: 'hidden' });
+      await setTabIdleOverlay(tabId);
       const currentSnapshot = await takeSnapshot(tabId, scopeSelector).catch(() => undefined);
       return {
         ok: false,
@@ -665,12 +710,12 @@ async function runBatch(params: Record<string, unknown>): Promise<BatchResult> {
     completedSteps += 1;
   }
 
-  await sendOverlay(tabId, { mode: 'hidden' });
-
   let currentSnapshot: SnapshotResult | undefined;
   if (returnSnapshot) {
     await waitForTabComplete(tabId, 2_000).catch(() => {});
     currentSnapshot = await takeSnapshot(tabId, scopeSelector).catch(() => undefined);
+  } else {
+    await setTabIdleOverlay(tabId);
   }
 
   return {
@@ -745,11 +790,7 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
     }
     case 'tabs.detach': {
       const tabId = params.tabId as number;
-      controlledTabs.delete(tabId);
-      await cdp.detach(tabId);
-      await sendOverlay(tabId, { mode: 'hidden' });
-      pushStateToHub();
-      broadcastState();
+      await releaseTab(tabId);
       return { detached: true };
     }
     case 'snapshot': {
@@ -767,55 +808,65 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
       const tab = await resolveTab(params.tabId as number | undefined);
       const tabId = tab.id!;
       assertTabUrlAllowed(tab.url);
+      const wasControlled = controlledTabs.has(tabId);
+      if (wasControlled) {
+        await sendOverlay(tabId, { mode: 'hidden', instant: true });
+      }
       const format: 'png' | 'jpeg' = params.format === 'jpeg' ? 'jpeg' : 'png';
       const quality = typeof params.quality === 'number' ? params.quality : 85;
       const fullPage = Boolean(params.fullPage);
       const selector = params.selector as string | undefined;
       const ref = params.ref as number | undefined;
 
-      if (!fullPage && !selector && ref === undefined) {
-        await chrome.tabs.update(tabId, { active: true });
-        if (tab.windowId !== undefined) {
-          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-        }
-        try {
-          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-            format,
-            quality: format === 'jpeg' ? quality : undefined,
-          });
-          const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
-          return {
-            tabId,
-            mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
-            base64,
-          } satisfies ScreenshotResult;
-        } catch {
-          // Fallback to on-demand CDP screenshot if captureVisibleTab is denied or unavailable.
-        }
-      }
-
-      let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
-      if (selector || ref !== undefined) {
-        await ensureContentScript(tabId);
-        const rectRes = await chrome.tabs.sendMessage(tabId, { type: 'nya:get_rect', selector, ref });
-        if (!rectRes?.ok || !rectRes.rect) {
-          throw new Error(rectRes?.error || 'Could not locate element for screenshot');
-        }
-        clip = {
-          x: Math.max(0, rectRes.rect.x),
-          y: Math.max(0, rectRes.rect.y),
-          width: Math.max(1, rectRes.rect.width),
-          height: Math.max(1, rectRes.rect.height),
-          scale: 1,
-        };
-      }
-
-      const wasAttached = cdp.isAttached(tabId);
       try {
-        return await cdp.captureScreenshot(tabId, { format, quality, fullPage, clip });
+        if (!fullPage && !selector && ref === undefined) {
+          await chrome.tabs.update(tabId, { active: true });
+          if (tab.windowId !== undefined) {
+            await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+          }
+          try {
+            const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+              format,
+              quality: format === 'jpeg' ? quality : undefined,
+            });
+            const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
+            return {
+              tabId,
+              mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+              base64,
+            } satisfies ScreenshotResult;
+          } catch {
+            // Fallback to on-demand CDP screenshot if captureVisibleTab is denied or unavailable.
+          }
+        }
+
+        let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
+        if (selector || ref !== undefined) {
+          await ensureContentScript(tabId);
+          const rectRes = await chrome.tabs.sendMessage(tabId, { type: 'nya:get_rect', selector, ref });
+          if (!rectRes?.ok || !rectRes.rect) {
+            throw new Error(rectRes?.error || 'Could not locate element for screenshot');
+          }
+          clip = {
+            x: Math.max(0, rectRes.rect.x),
+            y: Math.max(0, rectRes.rect.y),
+            width: Math.max(1, rectRes.rect.width),
+            height: Math.max(1, rectRes.rect.height),
+            scale: 1,
+          };
+        }
+
+        const wasAttached = cdp.isAttached(tabId);
+        try {
+          return await cdp.captureScreenshot(tabId, { format, quality, fullPage, clip });
+        } finally {
+          if (!wasAttached) {
+            await cdp.detach(tabId);
+          }
+        }
       } finally {
-        if (!wasAttached) {
-          await cdp.detach(tabId);
+        if (wasControlled) {
+          await setTabIdleOverlay(tabId);
         }
       }
     }
@@ -823,6 +874,7 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
       const tab = await resolveTab(params.tabId as number | undefined);
       const tabId = tab.id!;
       assertTabUrlAllowed(tab.url);
+      await markTabControlled(tab);
       await ensureContentScript(tabId).catch(() => {});
       await sendOverlay(tabId, {
         mode: 'active',
@@ -872,7 +924,7 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
           }));
         }
       } finally {
-        await sendOverlay(tabId, { mode: 'hidden' });
+        await setTabIdleOverlay(tabId);
       }
     }
     case 'diagnostics': {
@@ -930,7 +982,8 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
     case 'takeover.stop': {
       const tabId = params.tabId as number;
       if (tabId !== undefined) {
-        await sendOverlay(tabId, { mode: 'hidden' });
+        if (controlledTabs.has(tabId)) await setTabIdleOverlay(tabId);
+        else await sendOverlay(tabId, { mode: 'hidden' });
       }
       return { ok: true };
     }
@@ -956,9 +1009,9 @@ async function setPaused(next: boolean): Promise<void> {
   for (const tabId of controlledTabs) {
     if (paused) {
       await chrome.tabs.sendMessage(tabId, { type: 'nya:abort' }).catch(() => {});
-      await sendOverlay(tabId, { mode: 'active', alias: config.alias, label: '已暂停', paused: true });
+      await sendOverlay(tabId, { mode: 'active', alias: config.alias, label: '已暂停 · 等待恢复', paused: true, idle: true });
     } else {
-      await sendOverlay(tabId, { mode: 'hidden' });
+      await setTabIdleOverlay(tabId);
     }
   }
   pushStateToHub();
@@ -972,6 +1025,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'content:toggle_pause':
         await setPaused(!paused);
         sendResponse({ ok: true, paused });
+        break;
+      case 'content:detach_tab':
+        if (sender.tab?.id !== undefined) {
+          await releaseTab(sender.tab.id);
+        }
+        sendResponse({ ok: true });
         break;
       case 'content:takeover_resolved':
         sendHub({
@@ -1056,9 +1115,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const prev = tabIdleTimers.get(tabId);
+  if (prev) {
+    clearTimeout(prev);
+    tabIdleTimers.delete(tabId);
+  }
   if (controlledTabs.delete(tabId)) {
     pushStateToHub();
     broadcastState();
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === 'complete' && controlledTabs.has(tabId)) {
+    void ensureContentScript(tabId)
+      .then(() => setTabIdleOverlay(tabId))
+      .catch(() => {});
   }
 });
 

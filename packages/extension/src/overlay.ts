@@ -1,6 +1,6 @@
 export type OverlayState =
-  | { mode: 'hidden' }
-  | { mode: 'active'; label: string; alias?: string; paused?: boolean; showBorder?: boolean }
+  | { mode: 'hidden'; instant?: boolean }
+  | { mode: 'active'; label: string; alias?: string; paused?: boolean; idle?: boolean; showBorder?: boolean }
   | { mode: 'takeover'; takeoverId: string; reason: string; instructions?: string; alias?: string };
 
 export interface PointerRect {
@@ -26,13 +26,17 @@ export class StatusOverlay {
   private lastX = -100;
   private lastY = -100;
   private onPauseClick: () => void;
+  private onDetachClick: () => void;
   private onTakeoverResolve: (takeoverId: string, resumed: boolean) => void;
+  private lastMode: OverlayState['mode'] = 'hidden';
 
   constructor(opts: {
     onPauseClick: () => void;
+    onDetachClick: () => void;
     onTakeoverResolve: (takeoverId: string, resumed: boolean) => void;
   }) {
     this.onPauseClick = opts.onPauseClick;
+    this.onDetachClick = opts.onDetachClick;
     this.onTakeoverResolve = opts.onTakeoverResolve;
   }
 
@@ -108,6 +112,8 @@ export class StatusOverlay {
         from { opacity: 0; transform: translateY(-8px); }
         to { opacity: 1; transform: translateY(0); }
       }
+      .pill.no-anim { animation: none; }
+      .pill.idle { border-color: rgba(99, 102, 241, 0.45); }
       .pill.paused { border-color: rgba(245, 158, 11, 0.8); }
       .pill.takeover {
         border-radius: 12px;
@@ -183,6 +189,13 @@ export class StatusOverlay {
       .btn-pause { background: #374151; color: #f9fafb; }
       .btn-resume { background: #10b981; color: #052e16; }
       .btn-cancel { background: #4b5563; color: #f3f4f6; }
+      .btn-detach {
+        background: transparent;
+        color: #9ca3af;
+        border: 1px solid rgba(156, 163, 175, 0.3);
+        padding: 3px 8px;
+      }
+      .btn-detach:hover { color: #f3f4f6; border-color: rgba(243, 244, 246, 0.5); }
 
       .target-box {
         position: fixed;
@@ -195,6 +208,7 @@ export class StatusOverlay {
         transition: left 110ms ease, top 110ms ease, width 110ms ease, height 110ms ease, opacity 120ms ease;
       }
       .target-box.visible { opacity: 1; }
+      .target-box.idle { opacity: 0.4; border-style: dashed; }
 
       .cursor {
         position: fixed;
@@ -304,6 +318,7 @@ export class StatusOverlay {
     this.targetBox.style.top = `${by}px`;
     this.targetBox.style.width = `${bw}px`;
     this.targetBox.style.height = `${bh}px`;
+    this.targetBox.classList.remove('idle');
     this.targetBox.classList.add('visible');
 
     const cx = Math.min(Math.max(4, rect.x + rect.width / 2), window.innerWidth - 12);
@@ -346,10 +361,11 @@ export class StatusOverlay {
 
     if (state.mode === 'hidden') {
       this.currentTakeoverId = undefined;
+      this.lastMode = 'hidden';
       this.clearPointer();
       this.borderEl?.classList.remove('visible', 'paused');
       if (this.barWrap) this.barWrap.innerHTML = '';
-      this.hideTimer = setTimeout(() => {
+      const teardown = () => {
         if (this.host) {
           this.host.remove();
           this.host = undefined;
@@ -363,11 +379,18 @@ export class StatusOverlay {
           this.lastX = -100;
           this.lastY = -100;
         }
-      }, 220);
+      };
+      if (state.instant) {
+        teardown();
+      } else {
+        this.hideTimer = setTimeout(teardown, 220);
+      }
       return;
     }
 
     if (!this.ensureMounted() || !this.barWrap || !this.borderEl) return;
+    const wasSameMode = this.lastMode === state.mode;
+    this.lastMode = state.mode;
     this.barWrap.innerHTML = '';
 
     const showBorder = state.mode === 'takeover' || state.showBorder !== false;
@@ -378,7 +401,7 @@ export class StatusOverlay {
     );
 
     const pill = document.createElement('div');
-    pill.className = 'pill';
+    pill.className = wasSameMode ? 'pill no-anim' : 'pill';
 
     const dot = document.createElement('span');
     dot.className = 'dot';
@@ -393,6 +416,14 @@ export class StatusOverlay {
 
     if (state.mode === 'active') {
       if (state.paused) pill.classList.add('paused');
+      if (state.idle) pill.classList.add('idle');
+      if (this.targetBox) {
+        this.targetBox.classList.toggle('idle', Boolean(state.idle || state.paused));
+      }
+      if (state.idle && this.cursorTag && this.cursorEl?.classList.contains('visible')) {
+        this.cursorTag.textContent = state.paused ? '已暂停' : '待命';
+      }
+
       const text = document.createElement('span');
       text.className = 'text';
       text.textContent = state.paused ? '已暂停 · 等待恢复' : state.label;
@@ -406,6 +437,16 @@ export class StatusOverlay {
         this.onPauseClick();
       });
       pill.appendChild(btn);
+
+      const detachBtn = document.createElement('button');
+      detachBtn.className = 'btn-detach';
+      detachBtn.textContent = '释放';
+      detachBtn.title = '结束 AI 控制并关闭提示';
+      detachBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.onDetachClick();
+      });
+      pill.appendChild(detachBtn);
     } else if (state.mode === 'takeover') {
       pill.classList.add('takeover');
       this.currentTakeoverId = state.takeoverId;

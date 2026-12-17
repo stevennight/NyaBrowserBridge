@@ -55,3 +55,4 @@ Instead of calling one tool per click/fill, bundle the entire interaction into o
 - **`nya_diagnostics`**: Read console messages and failed network requests (4xx/5xx/CORS). Pass `attachCdp: true` on the first call to enable full CDP network/console capture.
 - **`nya_upload`**: Attach local files to an `<input type="file">` via on-demand CDP.
 - **`nya_takeover`**: Pause and display a top banner asking the user to manually finish login, 2FA, CAPTCHA, or payment. Wait for resume, then continue seamlessly.
+- **Release on finish**: While a tab is controlled, the glowing border, status pill, and parked cursor stay visible across turns. Always call `nya_tabs({ action: "detach", profile, tabId })` when done (unless closing the tab) to release control and dismiss the overlay.
