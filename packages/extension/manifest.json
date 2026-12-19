@@ -8,7 +8,6 @@
   "permissions": [
     "tabs",
     "tabGroups",
-    "activeTab",
     "scripting",
     "storage",
     "alarms",

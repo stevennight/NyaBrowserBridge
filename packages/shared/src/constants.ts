@@ -3,11 +3,32 @@ export const DEFAULT_HUB_PORT = 43919;
 
 /**
  * Deterministic Chrome MV3 extension ID derived from the RSA public key in
- * packages/extension/manifest.json ("key" field).
+ * packages/extension/manifest.json ("key" field) for local unpacked installs.
  */
 export const FIXED_EXTENSION_ID = 'omooegcalbfmdkdcdekgpemadmbbancf';
 
+/**
+ * Chrome Web Store published extension ID.
+ */
+export const CWS_EXTENSION_ID = 'lbcjjnfgjlalhapkgekgmicbamlnggan';
+
 export const ALLOWED_EXTENSION_ORIGIN = `chrome-extension://${FIXED_EXTENSION_ID}`;
+
+/**
+ * Build the set of allowed chrome-extension:// origins (local unpacked ID,
+ * Chrome Web Store ID, plus optional NYA_EXTRA_EXTENSION_IDS env overrides).
+ */
+export function getAllowedExtensionOrigins(extraIds: readonly string[] = []): Set<string> {
+  const ids = [FIXED_EXTENSION_ID, CWS_EXTENSION_ID, ...extraIds];
+  const origins = new Set<string>();
+  for (const raw of ids) {
+    const id = raw.trim().toLowerCase();
+    if (/^[a-p]{32}$/.test(id)) {
+      origins.add(`chrome-extension://${id}`);
+    }
+  }
+  return origins;
+}
 
 /** WebSocket heartbeat interval to keep MV3 Service Worker alive (Chrome 116+). */
 export const WS_HEARTBEAT_INTERVAL_MS = 20_000;

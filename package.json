@@ -17,6 +17,8 @@
     "test": "npm test -w @nya/shared && npm test -w @nya/hub-mcp",
     "install:plugin": "node scripts/install.mjs",
     "package:ext": "node scripts/package-ext.mjs",
+    "package:cws": "node scripts/package-ext.mjs --cws",
+    "publish:cws": "node scripts/publish-cws.mjs",
     "clean": "rm -rf packages/*/dist release"
   },
   "devDependencies": {

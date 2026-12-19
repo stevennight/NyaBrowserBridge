@@ -892,44 +892,13 @@ async function dispatchRpc(method: ExtRpcMethod, params: Record<string, unknown>
       const awaitPromise = params.awaitPromise !== false;
       const useCdp = Boolean(params.useCdp);
 
+      const wasAttached = cdp.isAttached(tabId);
       try {
-        if (useCdp) {
-          return await cdp.evaluate(tabId, expression, awaitPromise);
-        }
-
-        try {
-          const injected = await chrome.scripting.executeScript({
-            target: { tabId },
-            world: 'MAIN',
-            args: [expression, awaitPromise],
-            func: async (code: string, shouldAwait: boolean) => {
-              try {
-                const fn = new Function(`return (${code});`);
-                let val = fn();
-                if (shouldAwait && val && typeof val.then === 'function') {
-                  val = await val;
-                }
-                return { ok: true, value: val };
-              } catch (err) {
-                return { ok: false, error: err instanceof Error ? err.message : String(err) };
-              }
-            },
-          });
-          const first = injected[0]?.result as EvalResult | undefined;
-          if (first) {
-            if (!first.ok && first.error && /unsafe-eval|Content Security Policy/i.test(first.error)) {
-              return await cdp.evaluate(tabId, expression, awaitPromise);
-            }
-            return first;
-          }
-          return { ok: true, value: undefined } satisfies EvalResult;
-        } catch (err) {
-          return await cdp.evaluate(tabId, expression, awaitPromise).catch(() => ({
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          }));
-        }
+        return await cdp.evaluate(tabId, expression, awaitPromise);
       } finally {
+        if (!wasAttached && !useCdp) {
+          await cdp.detach(tabId);
+        }
         await setTabIdleOverlay(tabId);
       }
     }

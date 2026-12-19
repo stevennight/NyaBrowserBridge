@@ -17,6 +17,7 @@ import {
   WS_HEARTBEAT_INTERVAL_MS,
   WS_HEARTBEAT_TIMEOUT_MS,
   checkUrlAllowed,
+  getAllowedExtensionOrigins,
   normalizePairingCode,
   type BatchResult,
   type BrowserKind,
@@ -58,6 +59,8 @@ export interface HubServerOptions {
   port?: number;
   dataDir?: string;
   idleShutdownMs?: number;
+  /** Additional allowed 32-char Chrome extension IDs (e.g. Chrome Web Store ID). */
+  extraExtensionIds?: string[];
   /** Test-only hook to allow mock WebSocket clients without chrome-extension:// origin. */
   allowTestOrigin?: boolean;
   onIdleShutdown?: () => void;
@@ -116,6 +119,7 @@ export class NyaHubServer {
   private boundPort = 0;
   private readonly idleShutdownMs: number;
   private readonly allowTestOrigin: boolean;
+  private readonly allowedExtensionOrigins: Set<string>;
   private readonly onIdleShutdown?: () => void;
 
   private readonly httpServer: http.Server;
@@ -136,6 +140,14 @@ export class NyaHubServer {
     this.requestedPort = options.port ?? DEFAULT_HUB_PORT;
     this.idleShutdownMs = options.idleShutdownMs ?? DEFAULT_HUB_IDLE_SHUTDOWN_MS;
     this.allowTestOrigin = options.allowTestOrigin ?? false;
+    const envExtraIds = (process.env.NYA_EXTRA_EXTENSION_IDS ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    this.allowedExtensionOrigins = getAllowedExtensionOrigins([
+      ...(options.extraExtensionIds ?? []),
+      ...envExtraIds,
+    ]);
     this.onIdleShutdown = options.onIdleShutdown;
 
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
@@ -253,7 +265,7 @@ export class NyaHubServer {
 
     if (urlPath === '/ext') {
       const originAllowed =
-        origin === ALLOWED_EXTENSION_ORIGIN ||
+        (origin !== undefined && this.allowedExtensionOrigins.has(origin)) ||
         (this.allowTestOrigin && (!origin || origin === ALLOWED_EXTENSION_ORIGIN));
       if (!originAllowed) {
         this.rejectUpgrade(socket, 403, 'Forbidden extension origin');
