@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 /**
- * Upload (and optionally publish) the packaged Chrome Web Store zip via
- * the official Chrome Web Store Publish API v1.1.
+ * Upload (and optionally submit for review) the packaged Chrome Web Store zip
+ * via Chrome Web Store API v2 + Google Service Account JWT authentication.
  *
  * Required environment variables:
- *   CWS_EXTENSION_ID    - 32-char item ID from Chrome Web Store Developer Dashboard
- *   CWS_CLIENT_ID       - Google Cloud OAuth 2.0 Client ID
- *   CWS_CLIENT_SECRET   - Google Cloud OAuth 2.0 Client Secret
- *   CWS_REFRESH_TOKEN   - OAuth 2.0 Refresh Token with scope https://www.googleapis.com/auth/chromewebstore
+ *   CWS_SERVICE_ACCOUNT_JSON  - Google Cloud service account key JSON (the service
+ *                               account email must be added in CWS Developer Dashboard -> Account)
  *
- * Optional flags:
- *   --zip <path>        - Path to the CWS zip (defaults to release/nya-browser-bridge-ext-v<ver>-cws.zip)
- *   --publish           - Also submit the uploaded package for review (default: upload draft only)
- *   --target <target>   - Publish target: default | trustedTesters (default: default)
+ * Optional environment variables (default to NyaBrowserBridge's IDs):
+ *   CWS_PUBLISHER_ID          - Chrome Web Store publisher UUID
+ *   CWS_ITEM_ID               - 32-char Chrome Web Store item ID
+ *
+ * Optional CLI flags:
+ *   --zip <path>              - Path to the CWS zip (defaults to release/nya-browser-bridge-ext-v<ver>-cws.zip)
+ *   --publish                 - Also submit the uploaded package for review (default: upload draft only)
+ *   --publish-type <type>     - DEFAULT_PUBLISH | STAGED_PUBLISH (default: DEFAULT_PUBLISH)
  */
+import { createSign } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,99 +24,82 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 
+const DEFAULT_PUBLISHER_ID = '4f367267-78e9-4825-afdf-51e54b818202';
+const DEFAULT_ITEM_ID = 'lbcjjnfgjlalhapkgekgmicbamlnggan';
+const CWS_SCOPE = 'https://www.googleapis.com/auth/chromewebstore';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function parseArgs(argv) {
-  const args = { zip: null, publish: false, target: 'default' };
+  const args = { zip: null, publish: false, publishType: 'DEFAULT_PUBLISH' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--zip' && argv[i + 1]) {
       args.zip = argv[++i];
     } else if (a === '--publish') {
       args.publish = true;
-    } else if (a === '--target' && argv[i + 1]) {
-      args.target = argv[++i];
+    } else if (a === '--publish-type' && argv[i + 1]) {
+      args.publishType = argv[++i];
     }
   }
   return args;
 }
 
-async function fetchAccessToken({ clientId, clientSecret, refreshToken }) {
+async function callJson(label, url, init) {
+  const res = await fetch(url, init);
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`${label} failed (HTTP ${res.status}): ${text.slice(0, 2000)}`);
+  }
+  return text ? JSON.parse(text) : {};
+}
+
+async function fetchServiceAccountToken(keyJson) {
+  const key = JSON.parse(keyJson);
+  if (!key.client_email || !key.private_key) {
+    throw new Error('CWS_SERVICE_ACCOUNT_JSON is missing client_email or private_key.');
+  }
+  const tokenUri = key.token_uri || 'https://oauth2.googleapis.com/token';
+  const b64 = (v) =>
+    Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: 'RS256', typ: 'JWT' };
+  const claims = {
+    iss: key.client_email,
+    scope: CWS_SCOPE,
+    aud: tokenUri,
+    iat: now,
+    exp: now + 3600,
+  };
+  const unsigned = `${b64(header)}.${b64(claims)}`;
+  const signature = createSign('RSA-SHA256')
+    .update(unsigned)
+    .sign(key.private_key)
+    .toString('base64url');
+
   const body = new URLSearchParams({
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
-    grant_type: 'refresh_token',
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion: `${unsigned}.${signature}`,
   });
 
-  const res = await fetch('https://oauth2.googleapis.com/token', {
+  const json = await callJson('Google OAuth JWT exchange', tokenUri, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
   });
-
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.access_token) {
-    throw new Error(`Failed to obtain OAuth access token (${res.status}): ${JSON.stringify(json)}`);
+  if (!json.access_token) {
+    throw new Error(`Google token endpoint returned no access_token: ${JSON.stringify(json)}`);
   }
   return json.access_token;
 }
 
-async function uploadZip({ extensionId, accessToken, zipBuffer }) {
-  const url = `https://www.googleapis.com/upload/chromewebstore/v1.1/items/${encodeURIComponent(extensionId)}`;
-  const res = await fetch(url, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'x-goog-api-version': '2',
-      'Content-Type': 'application/zip',
-    },
-    body: zipBuffer,
-  });
-
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || json.uploadState === 'FAILURE') {
-    throw new Error(`CWS upload failed (${res.status}): ${JSON.stringify(json)}`);
-  }
-  return json;
-}
-
-async function publishItem({ extensionId, accessToken, target }) {
-  const url = `https://www.googleapis.com/chromewebstore/v1.1/items/${encodeURIComponent(extensionId)}/publish?publishTarget=${encodeURIComponent(target)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'x-goog-api-version': '2',
-      'Content-Length': '0',
-    },
-  });
-
-  const json = await res.json().catch(() => ({}));
-  const okStatuses = new Set(['OK', 'PENDING_REVIEW']);
-  const statuses = Array.isArray(json.status) ? json.status : [];
-  if (!res.ok || (statuses.length > 0 && !statuses.every((s) => okStatuses.has(s)))) {
-    throw new Error(`CWS publish failed (${res.status}): ${JSON.stringify(json)}`);
-  }
-  return json;
-}
-
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const extensionId = process.env.CWS_EXTENSION_ID?.trim();
-  const clientId = process.env.CWS_CLIENT_ID?.trim();
-  const clientSecret = process.env.CWS_CLIENT_SECRET?.trim();
-  const refreshToken = process.env.CWS_REFRESH_TOKEN?.trim();
+  const keyJson = process.env.CWS_SERVICE_ACCOUNT_JSON?.trim();
+  const publisherId = process.env.CWS_PUBLISHER_ID?.trim() || DEFAULT_PUBLISHER_ID;
+  const itemId = process.env.CWS_ITEM_ID?.trim() || DEFAULT_ITEM_ID;
 
-  const missing = [
-    ['CWS_EXTENSION_ID', extensionId],
-    ['CWS_CLIENT_ID', clientId],
-    ['CWS_CLIENT_SECRET', clientSecret],
-    ['CWS_REFRESH_TOKEN', refreshToken],
-  ]
-    .filter(([, v]) => !v)
-    .map(([k]) => k);
-
-  if (missing.length > 0) {
-    console.error(`[publish-cws] Missing required environment variables: ${missing.join(', ')}`);
+  if (!keyJson) {
+    console.error('[publish-cws] Missing required environment variable: CWS_SERVICE_ACCOUNT_JSON');
     process.exit(1);
   }
 
@@ -132,19 +118,63 @@ async function main() {
   }
 
   const zipBuffer = fs.readFileSync(zipPath);
-  console.log(`[publish-cws] Uploading ${path.basename(zipPath)} (${(zipBuffer.length / 1024).toFixed(1)} KB) to item ${extensionId}...`);
+  const resourceName = `publishers/${encodeURIComponent(publisherId)}/items/${encodeURIComponent(itemId)}`;
+  console.log(
+    `[publish-cws] Uploading ${path.basename(zipPath)} (${(zipBuffer.length / 1024).toFixed(1)} KB) to ${resourceName}...`
+  );
 
-  const accessToken = await fetchAccessToken({ clientId, clientSecret, refreshToken });
-  const uploadResult = await uploadZip({ extensionId, accessToken, zipBuffer });
-  console.log('[publish-cws] Upload result:', JSON.stringify(uploadResult));
+  const accessToken = await fetchServiceAccountToken(keyJson);
+  const authHeaders = { Authorization: `Bearer ${accessToken}` };
 
-  if (args.publish) {
-    console.log(`[publish-cws] Submitting item ${extensionId} for publish (target=${args.target})...`);
-    const publishResult = await publishItem({ extensionId, accessToken, target: args.target });
-    console.log('[publish-cws] Publish result:', JSON.stringify(publishResult));
-  } else {
-    console.log('[publish-cws] Uploaded as draft. Pass --publish to submit for Chrome Web Store review.');
+  const uploadRes = await callJson(
+    'Chrome Web Store upload (v2)',
+    `https://chromewebstore.googleapis.com/upload/v2/${resourceName}:upload`,
+    {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/zip' },
+      body: zipBuffer,
+    }
+  );
+
+  let uploadState = uploadRes.uploadState ?? '';
+  console.log(
+    `[publish-cws] Upload response: crxVersion=${uploadRes.crxVersion ?? 'n/a'} state=${uploadState}`
+  );
+
+  for (let i = 0; /IN_PROGRESS/.test(uploadState); i++) {
+    if (i >= 60) {
+      throw new Error('Chrome Web Store async upload still in progress after 5 minutes.');
+    }
+    await sleep(5000);
+    const statusRes = await callJson(
+      'Chrome Web Store fetchStatus (v2)',
+      `https://chromewebstore.googleapis.com/v2/${resourceName}:fetchStatus`,
+      { headers: authHeaders }
+    );
+    uploadState = statusRes.lastAsyncUploadState ?? '';
+    console.log(`[publish-cws] Poll #${i + 1}: lastAsyncUploadState=${uploadState}`);
   }
+
+  if (!/SUCCEEDED/.test(uploadState)) {
+    throw new Error(`Chrome Web Store upload failed: ${JSON.stringify(uploadRes)} (state=${uploadState})`);
+  }
+
+  if (!args.publish) {
+    console.log('[publish-cws] Uploaded as draft. Pass --publish to submit for Chrome Web Store review.');
+    return;
+  }
+
+  console.log(`[publish-cws] Submitting ${resourceName} for review (publishType=${args.publishType})...`);
+  const publishRes = await callJson(
+    'Chrome Web Store publish (v2)',
+    `https://chromewebstore.googleapis.com/v2/${resourceName}:publish`,
+    {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ publishType: args.publishType }),
+    }
+  );
+  console.log('[publish-cws] Publish result:', JSON.stringify(publishRes));
 }
 
 main().catch((err) => {

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       cws_mode:
-        description: 'Chrome Web Store upload mode'
+        description: 'Chrome Web Store 上传模式（draft=仅上传草稿 / publish=上传并提交审核 / skip=跳过）'
         required: true
         default: 'draft'
         type: choice
@@ -15,14 +15,14 @@ on:
           - draft
           - publish
           - skip
-      publish_target:
-        description: 'Chrome Web Store publish target (used when cws_mode=publish)'
+      publish_type:
+        description: 'Chrome Web Store 发布方式（cws_mode=publish 时生效）'
         required: true
-        default: 'default'
+        default: 'DEFAULT_PUBLISH'
         type: choice
         options:
-          - default
-          - trustedTesters
+          - DEFAULT_PUBLISH
+          - STAGED_PUBLISH
 
 permissions:
   contents: write
@@ -91,14 +91,13 @@ jobs:
               --generate-notes
           fi
 
-      - name: Upload / Publish to Chrome Web Store
+      - name: Upload / Publish to Chrome Web Store (API v2 Service Account)
         env:
-          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
-          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
-          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
-          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_SERVICE_ACCOUNT_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID || '4f367267-78e9-4825-afdf-51e54b818202' }}
+          CWS_ITEM_ID: ${{ vars.CWS_ITEM_ID || 'lbcjjnfgjlalhapkgekgmicbamlnggan' }}
           CWS_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.cws_mode || 'publish' }}
-          PUBLISH_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_target || 'default' }}
+          PUBLISH_TYPE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_type || 'DEFAULT_PUBLISH' }}
           CWS_ZIP: ${{ steps.meta.outputs.cws_zip }}
         run: |
           if [ "$CWS_MODE" = "skip" ]; then
@@ -106,18 +105,18 @@ jobs:
             exit 0
           fi
 
-          if [ -z "$CWS_EXTENSION_ID" ] || [ -z "$CWS_CLIENT_ID" ] || [ -z "$CWS_CLIENT_SECRET" ] || [ -z "$CWS_REFRESH_TOKEN" ]; then
+          if [ -z "$CWS_SERVICE_ACCOUNT_JSON" ]; then
             if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              echo "::error::Chrome Web Store secrets (CWS_EXTENSION_ID, CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN) are not configured."
+              echo "::error::Missing secret CWS_SERVICE_ACCOUNT_JSON. Add it under Settings -> Secrets and variables -> Actions."
               exit 1
             else
-              echo "::warning::Chrome Web Store secrets not configured yet; skipping CWS upload for tag push."
+              echo "::warning::Secret CWS_SERVICE_ACCOUNT_JSON not configured yet; skipping Chrome Web Store upload for tag push."
               exit 0
             fi
           fi
 
           if [ "$CWS_MODE" = "publish" ]; then
-            node scripts/publish-cws.mjs --zip "$CWS_ZIP" --publish --target "$PUBLISH_TARGET"
+            node scripts/publish-cws.mjs --zip "$CWS_ZIP" --publish --publish-type "$PUBLISH_TYPE"
           else
             node scripts/publish-cws.mjs --zip "$CWS_ZIP"
           fi

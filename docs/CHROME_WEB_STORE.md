@@ -129,24 +129,25 @@ Act as a local-only WebSocket bridge (127.0.0.1) connecting the user's browser p
 
 ---
 
-## 4. 使用 GitHub Actions 自动发版
+## 4. 使用 GitHub Actions 自动发版（Chrome Web Store API v2 + 服务账号）
 
 仓库已内置两个工作流：
-- `.github/workflows/ci.yml`：每次推送到 `main` 或发起 PR 时，自动执行构建、类型检查、单元测试，并校验 CWS 包不含 `manifest.key`。
-- `.github/workflows/release-cws.yml`：推送 `v*` 版本标签（例如 `v0.1.1`）或手动在 GitHub Actions 页面点击 **Run workflow** 时，自动打包、创建 GitHub Release，并通过 `scripts/publish-cws.mjs` 自动上传/发布到 Chrome 应用商店。
+- `.github/workflows/ci.yml`：每次推送到 `main` 或发起 PR 时，自动执行构建、类型检查、单元测试，并校验 CWS 包不含 `manifest.key`（无需任何密钥）。
+- `.github/workflows/release-cws.yml`：推送 `v*` 版本标签（例如 `v0.1.1`）或手动在 GitHub Actions 页面点击 **Run workflow** 时，自动打包、创建 GitHub Release，并通过 `scripts/publish-cws.mjs`（Chrome Web Store API v2）自动上传草稿或提交审核。
 
-### 首次建完草稿后的收尾配置
+### 只需配置 1 个 GitHub Secret
 
-1. **正式 Extension ID 已写入本地 Hub**：
-   `CWS_EXTENSION_ID = 'lbcjjnfgjlalhapkgekgmicbamlnggan'` 已写入 `packages/shared/src/constants.ts`，从 Chrome 应用商店安装的扩展可直接连接本地 Hub。
+`CWS_PUBLISHER_ID`（`4f367267-78e9-4825-afdf-51e54b818202`）和 `CWS_ITEM_ID`（`lbcjjnfgjlalhapkgekgmicbamlnggan`）已内置为默认值（也支持在仓库 Variables 中按需覆盖），你只需在仓库 **`Settings -> Secrets and variables -> Actions -> New repository secret`** 添加：
 
-2. **在 GitHub 仓库配置 4 个 Secrets**（路径：仓库 `Settings -> Secrets and variables -> Actions -> New repository secret`）：
-
-| Secret 名称 | 获取方式 / 填写值 |
+| Secret 名称 | 说明 |
 | --- | --- |
-| `CWS_EXTENSION_ID` | 直接填：`lbcjjnfgjlalhapkgekgmicbamlnggan` |
-| `CWS_CLIENT_ID` | Google Cloud Console -> API 和服务 -> 凭据 -> 创建 OAuth 2.0 客户端 ID（需先启用 **Chrome Web Store API**） |
-| `CWS_CLIENT_SECRET` | 同一个 OAuth 2.0 客户端的密钥 |
-| `CWS_REFRESH_TOKEN` | 使用权限范围 `https://www.googleapis.com/auth/chromewebstore` 通过 Google OAuth Playground 或 `curl` 换取的 Refresh Token |
+| `CWS_SERVICE_ACCOUNT_JSON` | Google Cloud 服务账号的 JSON 私钥全文（该服务账号邮箱需已添加到 Chrome 应用商店开发者后台 →「账号」） |
 
-配置完成后，以后每次改完版本号并推送标签（例如 `git tag v0.1.1 && git push origin v0.1.1`），或在 GitHub Actions 手动运行 `Release & Publish Chrome Web Store`，即可全自动完成打包与上架提交。
+#### 如果之前的 JSON 私钥找不到了怎么办？
+**不需要新建服务账号**，也不影响 `NyaPassword-chrome` 原来的自动发版：
+1. 打开 [Google Cloud Console → IAM 和管理 → 服务账号](https://console.cloud.google.com/iam-admin/serviceaccounts)
+2. 点进你之前为 Chrome 应用商店建好的那个服务账号
+3. 切到 **密钥（Keys）** 标签页 → **添加密钥（Add key）→ 创建新密钥（Create new key）→ JSON**
+4. 将刚下载的 `.json` 文件完整内容粘贴到本仓库的 `CWS_SERVICE_ACCOUNT_JSON` Secret 即可（同一服务账号最多可共存 10 个有效私钥，旧项目的密钥继续有效）。
+
+配置完成后，以后改完版本号推送标签（例如 `git tag v0.1.1 && git push origin v0.1.1`），或在 GitHub Actions 手动运行 `Release & Publish Chrome Web Store`，即可全自动完成打包与上架提交。
